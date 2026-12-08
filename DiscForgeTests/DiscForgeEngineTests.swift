@@ -2,6 +2,25 @@ import XCTest
 @testable import DiscForge
 
 final class DiscForgeEngineTests: XCTestCase {
+    func testAppSettingsCodableRoundTrip() throws {
+        let original = AppSettings(
+            themeMode: .dark,
+            defaultFileSystemPreset: .udfOnly,
+            defaultMediaPreset: .dvd9,
+            preserveLegacyVcdFiles: false,
+            confirmOverwrite: false,
+            verifyAfterWrite: true,
+            notifyWithDefaultSound: false,
+            showBackgroundProgressNotification: true,
+            keepAliveForegroundService: false
+        )
+
+        let encoded = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: encoded)
+
+        XCTAssertEqual(decoded, original)
+    }
+
     func testLittleEndianIntegerRoundTrip() {
         var bytes = [UInt8](repeating: 0, count: 8)
         BinaryPrimitives.putU32LE(buf: &bytes, offset: 0, value: 0x12345678)
