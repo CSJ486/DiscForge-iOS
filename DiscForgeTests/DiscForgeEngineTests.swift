@@ -21,6 +21,15 @@ final class DiscForgeEngineTests: XCTestCase {
         XCTAssertEqual(decoded, original)
     }
 
+    func testSectorHexDumpRendersPrintableAsciiAndReplacesControlBytes() {
+        let dump = DiscUtilsEngine.formatSectorHexDump(
+            data: [0x41, 0x00, 0x7E, 0x7F],
+            maxBytes: 4
+        )
+
+        XCTAssertTrue(dump.contains("|A.~.|"))
+    }
+
     func testLittleEndianIntegerRoundTrip() {
         var bytes = [UInt8](repeating: 0, count: 8)
         BinaryPrimitives.putU32LE(buf: &bytes, offset: 0, value: 0x12345678)
