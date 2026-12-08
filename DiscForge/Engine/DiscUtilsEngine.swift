@@ -34,8 +34,10 @@ enum DiscUtilsEngine {
             for i in 0..<16 {
                 if pos + i < limit {
                     let c = Int(data[pos + i])
-                    if c >= 32 && c <= 126, let scalar = Unicode.Scalar(UInt8(c)) {
-                        sb.unicodeScalars.append(scalar)
+                    if c >= 32 && c <= 126 {
+                        // UInt8 is always a valid Unicode scalar value, so this initializer
+                        // is non-optional and must not be used with conditional binding.
+                        sb.unicodeScalars.append(Unicode.Scalar(UInt8(c)))
                     } else {
                         sb += "."
                     }
