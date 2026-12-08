@@ -1,0 +1,282 @@
+name: DiscForge iOS CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: discforge-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  XCODE_VERSION: '27.1'
+  PROJECT_PATH: DiscForge.xcodeproj
+  SCHEME: DiscForge
+  BUNDLE_ID: com.csj486.discforge
+  SWIFT_TREAT_WARNINGS_AS_ERRORS: 'YES'
+
+jobs:
+  ios-ci:
+    name: Validate, test and build DiscForge
+    runs-on: xcode-27
+    timeout-minutes: 100
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7.0.1
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: ${{ env.XCODE_VERSION }}
+
+      - name: Show Apple toolchain versions
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS Simulator SDK: $(xcrun --sdk iphonesimulator --show-sdk-version)"
+          python3 - <<'PY'
+          import subprocess
+          def version_tuple(value):
+              return tuple(int(part) for part in value.split(".") if part.isdigit())
+          for sdk in ("iphoneos", "iphonesimulator"):
+              version = subprocess.check_output(
+                  ["xcrun", "--sdk", sdk, "--show-sdk-version"], text=True
+              ).strip()
+              if version_tuple(version) < (27, 1):
+                  raise SystemExit(f"{sdk} SDK {version} is too old; iOS 27.1+ is required.")
+          PY
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate and validate Xcode project
+        run: bash .github/scripts/generate-xcode-project.sh
+
+      - name: Parse all Swift sources
+        run: bash .github/scripts/validate-swift-source.sh
+
+      - name: Select an available iPhone simulator
+        id: simulator
+        run: |
+          set -euo pipefail
+          UDID="$(python3 .github/scripts/select-iphone-simulator.py)"
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Run DiscForge XCTest suite
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          set -o pipefail
+          xcodebuild test \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" \
+            -derivedDataPath build/test-derived \
+            -resultBundlePath build/logs/DiscForgeTests.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            2>&1 | tee build/logs/tests.log
+
+      - name: Build Debug iOS Simulator (ARM64)
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          set -o pipefail
+          xcodebuild clean build \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/simulator-derived \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            2>&1 | tee build/logs/debug-simulator.log
+
+      - name: Build Release iOS Simulator (ARM64)
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          set -o pipefail
+          xcodebuild build \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/simulator-derived \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            2>&1 | tee build/logs/release-simulator.log
+
+      - name: Build iPhone Duo simulator (when installed)
+        continue-on-error: false
+        run: |
+          set -euo pipefail
+          if xcrun simctl list devices available | grep -qi 'iPhone Duo'; then
+            set -o pipefail
+            xcodebuild build \
+              -project "$PROJECT_PATH" \
+              -scheme "$SCHEME" \
+              -configuration Debug \
+              -destination 'platform=iOS Simulator,name=iPhone Duo' \
+              -derivedDataPath build/duo-derived \
+              ARCHS=arm64 \
+              CODE_SIGNING_ALLOWED=NO \
+              SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+              2>&1 | tee build/logs/iphone-duo.log
+          else
+            echo "iPhone Duo simulator runtime/device is not installed on this runner; standard iPhone simulator builds remain successful."
+            echo "iPhone Duo simulator was not present on this hosted image; see Apple Xcode Device Hub for local testing." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Archive unsigned Debug device build
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs build/archives
+          set -o pipefail
+          xcodebuild archive \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/archives/DiscForge-Debug.xcarchive \
+            -derivedDataPath build/device-derived/Debug \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            2>&1 | tee build/logs/debug-device-archive.log
+
+      - name: Archive unsigned Release device build
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs build/archives
+          set -o pipefail
+          xcodebuild archive \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/archives/DiscForge-Release.xcarchive \
+            -derivedDataPath build/device-derived/Release \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            2>&1 | tee build/logs/release-device-archive.log
+
+      - name: Check optional Apple device-signing credentials
+        id: signing
+        env:
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_DEVELOPMENT_CERTIFICATE_BASE64: ${{ secrets.IOS_DEVELOPMENT_CERTIFICATE_BASE64 }}
+          IOS_DEVELOPMENT_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DEVELOPMENT_CERTIFICATE_PASSWORD }}
+          IOS_DEVELOPMENT_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_DEVELOPMENT_PROVISIONING_PROFILE_BASE64 }}
+          IOS_DISTRIBUTION_CERTIFICATE_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          IOS_DISTRIBUTION_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          IOS_ADHOC_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_ADHOC_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          required=(IOS_TEAM_ID IOS_DEVELOPMENT_CERTIFICATE_BASE64 IOS_DEVELOPMENT_CERTIFICATE_PASSWORD IOS_DEVELOPMENT_PROVISIONING_PROFILE_BASE64 IOS_DISTRIBUTION_CERTIFICATE_BASE64 IOS_DISTRIBUTION_CERTIFICATE_PASSWORD IOS_ADHOC_PROVISIONING_PROFILE_BASE64)
+          missing=()
+          for name in "${required[@]}"; do
+            if [[ -z "${!name:-}" ]]; then missing+=("$name"); fi
+          done
+          if ((${#missing[@]} == 0)); then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+            echo 'Apple signing credentials detected. Signed IPA export will be attempted.'
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo 'Apple signing credentials are incomplete. Unsigned inspection IPA containers will be produced.'
+            echo "Missing secret names: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Export signed Debug and Release device IPAs
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_DEVELOPMENT_CERTIFICATE_BASE64: ${{ secrets.IOS_DEVELOPMENT_CERTIFICATE_BASE64 }}
+          IOS_DEVELOPMENT_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DEVELOPMENT_CERTIFICATE_PASSWORD }}
+          IOS_DEVELOPMENT_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_DEVELOPMENT_PROVISIONING_PROFILE_BASE64 }}
+          IOS_DISTRIBUTION_CERTIFICATE_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          IOS_DISTRIBUTION_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          IOS_ADHOC_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_ADHOC_PROVISIONING_PROFILE_BASE64 }}
+          PROJECT_PATH: ${{ env.PROJECT_PATH }}
+          SCHEME: ${{ env.SCHEME }}
+          BUNDLE_ID: ${{ env.BUNDLE_ID }}
+          OUTPUT_DIR: build/artifacts
+          ARCHIVE_DIR: build/signed-archives
+        run: bash .github/scripts/build-signed-ipas.sh
+
+      - name: Package unsigned Debug and Release device IPAs
+        if: steps.signing.outputs.enabled != 'true'
+        env:
+          BUNDLE_ID: ${{ env.BUNDLE_ID }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/package-unsigned-ipas.sh \
+            build/archives/DiscForge-Debug.xcarchive \
+            build/archives/DiscForge-Release.xcarchive \
+            build/artifacts
+
+      - name: Package Debug and Release simulator apps for artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p build/artifacts
+          for configuration in Debug Release; do
+            APP="build/simulator-derived/Build/Products/${configuration}-iphonesimulator/DiscForge.app"
+            if [[ ! -d "$APP" ]]; then
+              echo "::error::Missing ${configuration} simulator app at $APP" >&2
+              exit 1
+            fi
+            (cd "$(dirname "$APP")" && ditto -c -k --sequesterRsrc --keepParent DiscForge.app "$GITHUB_WORKSPACE/build/artifacts/DiscForge-${configuration}-iOS-Simulator.zip")
+          done
+
+      - name: Generate SHA-256 checksums
+        run: python3 .github/scripts/create-checksums.py build/artifacts
+
+      - name: Upload CI build artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: DiscForge-iOS-CI-${{ github.run_number }}
+          path: build/artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build and test logs
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: DiscForge-iOS-CI-Logs-${{ github.run_number }}
+          path: build/logs/*
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Build summary
+        if: always()
+        run: |
+          {
+            echo '## DiscForge iOS CI'
+            echo ''
+            echo "- Xcode: $(xcodebuild -version | head -n 1)"
+            echo "- Bundle ID: $BUNDLE_ID"
+            echo '- Minimum iOS: 18.0'
+            echo '- Simulator architecture: ARM64'
+            echo '- Swift warnings are treated as errors.'
+          } >> "$GITHUB_STEP_SUMMARY"

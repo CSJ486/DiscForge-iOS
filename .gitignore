@@ -1,0 +1,24 @@
+# Generated Xcode project (recreated from project.yml)
+DiscForge.xcodeproj/
+
+# Xcode build products and local state
+build/
+DerivedData/
+*.xcuserstate
+*.xcuserdatad/
+xcuserdata/
+*.xcresult
+
+# Swift Package Manager / Xcode caches
+.build/
+.swiftpm/
+SourcePackages/
+
+# macOS
+.DS_Store
+
+# Signing material and temporary exports
+*.p12
+*.mobileprovision
+*.keychain-db
+ExportOptions*.plist

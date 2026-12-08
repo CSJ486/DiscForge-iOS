@@ -1,0 +1,249 @@
+name: DiscForge GitHub Release (Bot)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (for example v1.0.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: discforge-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  XCODE_VERSION: '27.1'
+  PROJECT_PATH: DiscForge.xcodeproj
+  SCHEME: DiscForge
+  BUNDLE_ID: com.csj486.discforge
+  SWIFT_TREAT_WARNINGS_AS_ERRORS: 'YES'
+
+jobs:
+  release:
+    name: Build and publish DiscForge release
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: ${{ env.XCODE_VERSION }}
+
+      - name: Resolve and validate release tag
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == 'push' ]]; then VERSION="$GITHUB_REF_NAME"; else VERSION="$INPUT_VERSION"; fi
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "::error::Invalid release version '$VERSION'. Use v1.2.3 or v1.2.3-rc.1." >&2
+            exit 1
+          fi
+          echo "tag=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Create requested tag for manual release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${RELEASE_TAG} already exists. Choose a new release version." >&2
+            exit 1
+          fi
+          git tag "$RELEASE_TAG" "$GITHUB_SHA"
+          git push origin "$RELEASE_TAG"
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
+          xcodegen --version
+
+      - name: Generate and validate Xcode project
+        run: bash .github/scripts/generate-xcode-project.sh
+
+      - name: Parse Swift sources
+        run: bash .github/scripts/validate-swift-source.sh
+
+      - name: Select available iPhone simulator
+        id: simulator
+        run: |
+          set -euo pipefail
+          UDID="$(python3 .github/scripts/select-iphone-simulator.py)"
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Run DiscForge XCTest suite
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          set -o pipefail
+          xcodebuild test \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" \
+            -derivedDataPath build/test-derived \
+            CODE_SIGNING_ALLOWED=NO \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            2>&1 | tee build/logs/release-tests.log
+
+      - name: Build Debug iOS Simulator (ARM64)
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs build/artifacts
+          set -o pipefail
+          xcodebuild clean build \
+            -project "$PROJECT_PATH" -scheme "$SCHEME" -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/simulator-derived \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            2>&1 | tee build/logs/debug-simulator.log
+
+      - name: Build Release iOS Simulator (ARM64)
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          xcodebuild build \
+            -project "$PROJECT_PATH" -scheme "$SCHEME" -configuration Release \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/simulator-derived \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            2>&1 | tee build/logs/release-simulator.log
+
+      - name: Archive unsigned Debug device build
+        run: |
+          set -euo pipefail
+          mkdir -p build/archives
+          set -o pipefail
+          xcodebuild archive \
+            -project "$PROJECT_PATH" -scheme "$SCHEME" -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/archives/DiscForge-Debug.xcarchive \
+            -derivedDataPath build/device-derived/Debug \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            2>&1 | tee build/logs/debug-device-archive.log
+
+      - name: Archive unsigned Release device build
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          xcodebuild archive \
+            -project "$PROJECT_PATH" -scheme "$SCHEME" -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/archives/DiscForge-Release.xcarchive \
+            -derivedDataPath build/device-derived/Release \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            2>&1 | tee build/logs/release-device-archive.log
+
+      - name: Detect Apple signing secrets
+        id: signing
+        env:
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_DEVELOPMENT_CERTIFICATE_BASE64: ${{ secrets.IOS_DEVELOPMENT_CERTIFICATE_BASE64 }}
+          IOS_DEVELOPMENT_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DEVELOPMENT_CERTIFICATE_PASSWORD }}
+          IOS_DEVELOPMENT_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_DEVELOPMENT_PROVISIONING_PROFILE_BASE64 }}
+          IOS_DISTRIBUTION_CERTIFICATE_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          IOS_DISTRIBUTION_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          IOS_ADHOC_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_ADHOC_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          required=(IOS_TEAM_ID IOS_DEVELOPMENT_CERTIFICATE_BASE64 IOS_DEVELOPMENT_CERTIFICATE_PASSWORD IOS_DEVELOPMENT_PROVISIONING_PROFILE_BASE64 IOS_DISTRIBUTION_CERTIFICATE_BASE64 IOS_DISTRIBUTION_CERTIFICATE_PASSWORD IOS_ADHOC_PROVISIONING_PROFILE_BASE64)
+          missing=()
+          for name in "${required[@]}"; do [[ -n "${!name:-}" ]] || missing+=("$name"); done
+          if ((${#missing[@]} == 0)); then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo 'Apple signing secrets are incomplete; the release will contain unsigned inspection IPA containers.' >> "$GITHUB_STEP_SUMMARY"
+            echo "Missing signing secret names: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Export signed Debug and Release device IPAs
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_DEVELOPMENT_CERTIFICATE_BASE64: ${{ secrets.IOS_DEVELOPMENT_CERTIFICATE_BASE64 }}
+          IOS_DEVELOPMENT_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DEVELOPMENT_CERTIFICATE_PASSWORD }}
+          IOS_DEVELOPMENT_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_DEVELOPMENT_PROVISIONING_PROFILE_BASE64 }}
+          IOS_DISTRIBUTION_CERTIFICATE_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          IOS_DISTRIBUTION_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          IOS_ADHOC_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_ADHOC_PROVISIONING_PROFILE_BASE64 }}
+          PROJECT_PATH: ${{ env.PROJECT_PATH }}
+          SCHEME: ${{ env.SCHEME }}
+          BUNDLE_ID: ${{ env.BUNDLE_ID }}
+          OUTPUT_DIR: build/artifacts
+          ARCHIVE_DIR: build/signed-archives
+        run: bash .github/scripts/build-signed-ipas.sh
+
+      - name: Package unsigned Debug and Release device IPAs
+        if: steps.signing.outputs.enabled != 'true'
+        env:
+          BUNDLE_ID: ${{ env.BUNDLE_ID }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/package-unsigned-ipas.sh \
+            build/archives/DiscForge-Debug.xcarchive \
+            build/archives/DiscForge-Release.xcarchive \
+            build/artifacts
+
+      - name: Package Debug and Release Simulator apps
+        run: |
+          set -euo pipefail
+          for configuration in Debug Release; do
+            APP="build/simulator-derived/Build/Products/${configuration}-iphonesimulator/DiscForge.app"
+            if [[ ! -d "$APP" ]]; then echo "::error::Missing simulator app: $APP"; exit 1; fi
+            ditto -c -k --sequesterRsrc --keepParent "$APP" "build/artifacts/DiscForge-${configuration}-iOS-Simulator.zip"
+          done
+
+      - name: Package Xcode archive bundles
+        run: |
+          set -euo pipefail
+          for configuration in Debug Release; do
+            ARCHIVE="build/archives/DiscForge-${configuration}.xcarchive"
+            test -d "$ARCHIVE"
+            ditto -c -k --sequesterRsrc --keepParent "$ARCHIVE" "build/artifacts/DiscForge-${configuration}-iOS-Archive.zip"
+          done
+
+      - name: Generate SHA-256 checksums
+        run: python3 .github/scripts/create-checksums.py build/artifacts
+
+      - name: Publish GitHub Release as Actions bot
+        uses: softprops/action-gh-release@v3.0.5
+        with:
+          token: ${{ github.token }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: build/artifacts/*
+
+      - name: Release summary
+        if: always()
+        run: |
+          {
+            echo '## DiscForge Release'
+            echo ''
+            echo "- Version: ${{ steps.version.outputs.tag }}"
+            echo '- Bundle ID: com.csj486.discforge'
+            echo '- Minimum iOS: 18.0'
+            echo '- iOS Simulator: Debug and Release (ARM64)'
+            echo '- Device IPA: signed if credentials are configured; otherwise unsigned inspection containers'
+            echo '- Appetize credentials are not required for GitHub Releases.'
+          } >> "$GITHUB_STEP_SUMMARY"

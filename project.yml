@@ -1,0 +1,79 @@
+name: DiscForge
+options:
+  minimumXcodeGenVersion: "2.48.0"
+  bundleIdPrefix: com.csj486
+  xcodeVersion: "27.1"
+  projectFormat: xcode27_0
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    CLANG_WARN_DOCUMENTATION_COMMENTS: YES
+targets:
+  DiscForge:
+    type: application
+    platform: iOS
+    sources:
+      - path: DiscForge
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: DiscForge
+        PRODUCT_BUNDLE_IDENTIFIER: com.csj486.discforge
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: DiscForge/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        SWIFT_EMIT_LOC_STRINGS: NO
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+          SWIFT_COMPILATION_MODE: wholemodule
+  DiscForgeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: DiscForgeTests
+    dependencies:
+      - target: DiscForge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.csj486.discforge.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/DiscForge.app/DiscForge"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  DiscForge:
+    build:
+      targets:
+        DiscForge: all
+        DiscForgeTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - DiscForgeTests
+      gatherCoverageData: true
+      coverageTargets:
+        - DiscForge
+    archive:
+      config: Release
+    management:
+      shared: true
+      orderHint: 1
