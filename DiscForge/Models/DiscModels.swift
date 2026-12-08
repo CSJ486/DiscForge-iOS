@@ -76,7 +76,7 @@ enum UdfRevision: String, CaseIterable, Identifiable {
     }
 }
 
-enum FileSystemPreset: String, CaseIterable, Identifiable {
+enum FileSystemPreset: String, CaseIterable, Identifiable, Codable {
     case iso9660 = "ISO_9660"
     case iso9660Joliet = "ISO_9660_JOLIET"
     case udfOnly = "UDF_ONLY"
@@ -232,7 +232,7 @@ enum CapacityUnit: String, CaseIterable, Identifiable {
     }
 }
 
-enum DiscMediaPreset: String, CaseIterable, Identifiable {
+enum DiscMediaPreset: String, CaseIterable, Identifiable, Codable {
     case cdRom650 = "CD_ROM_650"
     case cdR700 = "CD_R_700"
     case miniCd = "MINI_CD"
