@@ -196,31 +196,160 @@ extension DiscForgeViewModel {
 
     // MARK: - CDs and optical image converter
 
+    func updateConverterOptions(_ transform: (DiscConversionOptions) -> DiscConversionOptions) {
+        converterOptions = transform(converterOptions)
+    }
+
+    func clearConverterSource() {
+        if converterIsConverting { return }
+        converterSourceURL = nil
+        converterDescriptorURL = nil
+        converterSourceFilename = nil
+        converterSourceBytes = 0
+        converterDetectedLayout = nil
+        converterDescriptorFilename = nil
+        converterParsedSheet = nil
+        converterLastReport = nil
+        converterProgress = 0
+        converterStatus = nil
+    }
+
+    func clearConverterDescriptor() {
+        if converterIsConverting { return }
+        converterDescriptorURL = nil
+        converterDescriptorFilename = nil
+        converterParsedSheet = nil
+        guard let srcURL = converterSourceURL, let srcName = converterSourceFilename else { return }
+        Task {
+            let reader = imageReader
+            let layout: DetectedOpticalImageLayout? = try? await Task.detached {
+                let src = try reader.openPickedFile(url: srcURL)
+                defer { src.close() }
+                return try DiscConverterEngine.detectInputLayout(source: src, filename: srcName, attachedSheet: nil)
+            }.value
+            if let layout = layout { converterDetectedLayout = layout }
+        }
+    }
+
+    func cancelConverterTask() {
+        converterTask?.cancel()
+    }
+
     func pickConverterSource(_ url: URL) {
         Task {
             processingMessage = "Processing..... Detecting optical image layout..."
             ScopedAccessRegistry.shared.retain(url)
             do {
+                let described = PickedFileInfo.describe(url)
+                let ext = described.name.substringAfterLast(".", missingDelimiterValue: "").lowercased()
+                if (ext == "ccd" || ext == "cue") && described.size >= 1 && described.size <= 1024 * 1024 {
+                    let text = try String(contentsOf: url, encoding: .utf8)
+                    let sheet = ext == "ccd" ? CcdCueSheetParser.parseCcd(text) : CcdCueSheetParser.parseCue(text)
+                    converterDescriptorURL = url
+                    converterDescriptorFilename = described.name
+                    converterParsedSheet = sheet
+                    converterLastReport = nil
+
+                    if let existingURL = converterSourceURL,
+                       let existingName = converterSourceFilename,
+                       converterDetectedLayout?.isDescriptorOnly != true {
+                        let reader = imageReader
+                        let updated: DetectedOpticalImageLayout = try await Task.detached {
+                            let src = try reader.openPickedFile(url: existingURL)
+                            defer { src.close() }
+                            return try DiscConverterEngine.detectInputLayout(source: src, filename: existingName, attachedSheet: sheet)
+                        }.value
+                        converterDetectedLayout = updated
+                        converterStatus = "Paired \(described.name) (\(sheet.tracks.count) track(s)) with \(existingName)"
+                    } else {
+                        converterSourceURL = nil
+                        converterSourceFilename = described.name
+                        converterSourceBytes = described.size
+                        let firstIsMode2 = sheet.tracks.first?.isMode2 == true
+                        converterDetectedLayout = DetectedOpticalImageLayout(
+                            detectedFormatLabel: "\(sheet.formatLabel) (\(sheet.tracks.count) track(s))",
+                            physicalSectorSize: 2352,
+                            userDataOffset: firstIsMode2 ? 24 : 16,
+                            isMode2: firstIsMode2,
+                            sectorCount: 0,
+                            isDescriptorOnly: true,
+                            tracks: sheet.tracks
+                        )
+                        converterProgress = 0
+                        converterStatus = "Loaded \(described.name) (\(sheet.tracks.count) track(s)). Now pick the paired .img / .bin optical data file."
+                    }
+                    processingMessage = nil
+                    return
+                }
+
+                let currentSheet = converterParsedSheet
                 let reader = imageReader
-                let info: (name: String, size: Int, layout: DetectedOpticalImageLayout) = try await Task.detached {
-                    let described = PickedFileInfo.describe(url)
+                let info: (size: Int, layout: DetectedOpticalImageLayout) = try await Task.detached {
                     let src = try reader.openPickedFile(url: url)
                     defer { src.close() }
-                    let detected = try DiscConverterEngine.detectInputLayout(source: src, filename: described.name)
+                    let detected = try DiscConverterEngine.detectInputLayout(source: src, filename: described.name, attachedSheet: currentSheet)
                     let exactBytes = max(src.totalRawBytes, described.size)
-                    return (described.name, exactBytes, detected)
+                    return (exactBytes, detected)
                 }.value
                 converterSourceURL = url
-                converterSourceFilename = info.name
+                converterSourceFilename = described.name
                 converterSourceBytes = info.size
                 converterDetectedLayout = info.layout
+                converterLastReport = nil
                 converterProgress = 0
-                converterStatus = "Ready: \(info.layout.detectedFormatLabel)"
+                if info.layout.isChd, let chd = info.layout.chdInfo, !chd.isReadableCodec {
+                    converterStatus = chd.unsupportedCodecReason
+                } else if currentSheet != nil {
+                    converterStatus = "Ready: \(info.layout.detectedFormatLabel) + \(converterDescriptorFilename ?? "")"
+                } else {
+                    converterStatus = "Ready: \(info.layout.detectedFormatLabel)"
+                }
             } catch {
                 converterStatus = "Failed to open source image: \(error.friendlyMessage)"
             }
             processingMessage = nil
         }
+    }
+
+    func pickConverterDescriptor(_ url: URL) {
+        Task {
+            processingMessage = "Processing..... Parsing .ccd / .cue descriptor..."
+            ScopedAccessRegistry.shared.retain(url)
+            do {
+                let name = PickedFileInfo.describe(url).name
+                let text = try String(contentsOf: url, encoding: .utf8)
+                let ext = name.substringAfterLast(".", missingDelimiterValue: "").lowercased()
+                let sheet = (ext == "ccd" || text.range(of: "[CloneCD]", options: .caseInsensitive) != nil)
+                    ? CcdCueSheetParser.parseCcd(text)
+                    : CcdCueSheetParser.parseCue(text)
+                converterDescriptorURL = url
+                converterDescriptorFilename = name
+                converterParsedSheet = sheet
+
+                if let srcURL = converterSourceURL, let srcName = converterSourceFilename {
+                    let reader = imageReader
+                    let updated: DetectedOpticalImageLayout = try await Task.detached {
+                        let src = try reader.openPickedFile(url: srcURL)
+                        defer { src.close() }
+                        return try DiscConverterEngine.detectInputLayout(source: src, filename: srcName, attachedSheet: sheet)
+                    }.value
+                    converterDetectedLayout = updated
+                    converterStatus = "Attached \(name) (\(sheet.tracks.count) track(s))"
+                }
+            } catch {
+                converterStatus = "Failed to parse descriptor: \(error.friendlyMessage)"
+            }
+            processingMessage = nil
+        }
+    }
+
+    /// Opens the converter's source in the ISO explorer. Returns false when not applicable.
+    @discardableResult
+    func inspectConverterSourceInExplorer() -> Bool {
+        guard let srcURL = converterSourceURL else { return false }
+        if converterDetectedLayout?.isDescriptorOnly == true || converterDetectedLayout?.isChd == true { return false }
+        openAndInspectIso(srcURL)
+        return true
     }
 
     func convertOpticalImage(
@@ -231,11 +360,15 @@ extension DiscForgeViewModel {
     ) {
         guard let srcURL = converterSourceURL else { return }
         let srcName = converterSourceFilename ?? "disc.iso"
-        Task { [weak self] in
+        let currentSheet = converterParsedSheet
+        let currentOptions = converterOptions
+        converterTask?.cancel()
+        converterTask = Task { [weak self] in
             guard let self else { return }
             let taskId = "conv_\(nowMillis())"
             converterIsConverting = true
             converterProgress = 0
+            converterLastReport = nil
             converterStatus = "Converting to \(targetFormat.label)..."
             beginBackgroundTask(taskId: taskId, title: "Converting \(srcName)", message: "Converting to \(targetFormat.label)...")
 
@@ -243,24 +376,19 @@ extension DiscForgeViewModel {
             let primaryName = FileImportHelper.uniqueCopyFilename(inDirectory: destination, desiredName: primaryDisplayName)
             let primaryURL = destination.appendingPathComponent(primaryName)
             var sidecarURL: URL? = nil
-            if writeSidecar {
-                let sidecarExt: String
-                switch targetFormat {
-                case .binCue: sidecarExt = "cue"
-                case .mdfMds: sidecarExt = "mds"
-                case .iso, .imgRaw: sidecarExt = ""
-                }
-                if !sidecarExt.isEmpty {
-                    let base = primaryName.substringBeforeLast(".", missingDelimiterValue: primaryName)
-                    let sidecarName = FileImportHelper.uniqueCopyFilename(inDirectory: destination, desiredName: "\(base).\(sidecarExt)")
-                    sidecarURL = destination.appendingPathComponent(sidecarName)
-                }
+            var sidecarName: String? = nil
+            if writeSidecar, let sidecarExt = targetFormat.sidecarExtension, !sidecarExt.isEmpty {
+                let base = primaryName.substringBeforeLast(".", missingDelimiterValue: primaryName)
+                let name = FileImportHelper.uniqueCopyFilename(inDirectory: destination, desiredName: "\(base).\(sidecarExt)")
+                sidecarName = name
+                sidecarURL = destination.appendingPathComponent(name)
             }
 
             var primaryStream: FileOutputByteStream? = nil
             var sidecarStream: FileOutputByteStream? = nil
             let reader = imageReader
             let throttle = ProgressThrottle()
+            let cacheDir = FileManager.default.temporaryDirectory
             do {
                 let ps = try FileOutputByteStream(url: primaryURL)
                 primaryStream = ps
@@ -269,13 +397,17 @@ extension DiscForgeViewModel {
                 }
                 let src = try reader.openPickedFile(url: srcURL)
                 defer { src.close() }
-                let resLayout = try await DiscConverterEngine.convertImage(
+                let outcome = try await DiscConverterEngine.convertImageWithReport(
                     source: src,
                     sourceFilename: srcName,
                     targetFormat: targetFormat,
                     primaryOut: ps,
                     sidecarOut: sidecarStream,
                     primaryOutputFilename: primaryName,
+                    sidecarOutputFilename: sidecarName,
+                    attachedSheet: currentSheet,
+                    options: currentOptions,
+                    cacheDir: cacheDir,
                     onProgress: { [weak self] done, total in
                         if throttle.shouldUpdate(force: done >= total) {
                             let frac = min(max(Float(done) / Float(max(total, 1)), 0), 1)
@@ -291,22 +423,30 @@ extension DiscForgeViewModel {
                         }
                     }
                 )
+                try Task.checkCancellation()
                 try ps.close()
                 try sidecarStream?.close()
                 primaryStream = nil
                 sidecarStream = nil
 
-                let outSectorBytes: Int
-                switch targetFormat {
-                case .binCue, .mdfMds: outSectorBytes = 2352
-                case .iso, .imgRaw: outSectorBytes = 2048
-                }
-                let resultMsg = "Converted \(resLayout.sectorCount) sectors "
-                    + "(\(CapacityCalculator.formatBytes(bytes: resLayout.sectorCount * outSectorBytes))) "
+                let report = outcome.report
+                var resultMsg = "Converted \(report.sectorCount) sectors "
+                    + "(\(CapacityCalculator.formatBytes(bytes: report.outputBytes))) "
                     + "to \(targetFormat.label) as \(primaryName)"
+                if let saved = report.compressionSavedPercent, saved > 0 {
+                    resultMsg += " • Saved \(String(format: "%.1f", saved))%"
+                }
                 converterProgress = 1
+                converterLastReport = report
                 converterStatus = resultMsg
                 finishBackgroundTask(taskId: taskId, title: "Disc Conversion Completed", message: resultMsg, isSuccess: true)
+            } catch is CancellationError {
+                try? primaryStream?.close()
+                try? sidecarStream?.close()
+                try? FileManager.default.removeItem(at: primaryURL)
+                if let sidecarURL = sidecarURL { try? FileManager.default.removeItem(at: sidecarURL) }
+                converterStatus = "Conversion cancelled."
+                finishBackgroundTask(taskId: taskId, title: "Disc Conversion Cancelled", message: "Cancelled by user.", isSuccess: false)
             } catch {
                 try? primaryStream?.close()
                 try? sidecarStream?.close()
@@ -319,6 +459,7 @@ extension DiscForgeViewModel {
             converterIsConverting = false
         }
     }
+
 
     // MARK: - DiscUtils toolkit
 

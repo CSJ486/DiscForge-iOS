@@ -27,7 +27,7 @@ enum AppDestination: String, CaseIterable, Identifiable, Hashable {
         case .explorer: return "Explorer"
         case .templates: return "Templates"
         case .capacity: return "Capacity"
-        case .properties: return "Properties"
+        case .properties: return "Disc Details"
         case .floppyCreator: return "Floppy Creator"
         case .converter: return "CDs Converter"
         case .discutils: return "DiscUtils"
@@ -70,9 +70,21 @@ struct DiscProjectUiState {
     var preserveLegacyVcdFiles: Bool = true
     var cueSheetText: String = ""
     var cueManuallyEdited: Bool = false
+    var manualCompressionRatioPercent: Int? = nil
     var statusBanner: String? = nil
 
     // MARK: Derived values
+
+    var isMixedAudioDataProject: Bool {
+        activeTemplate?.id == .audioDataCd
+    }
+
+    var authoringMode: DiscAuthoringMode {
+        if activeTemplate?.id == .audioDataCd { return .mixedAudioData }
+        if capacityConfig.sectorMode == .audio2352 && audioCdMetadata.isEnhancedCdExtra { return .audioCdEnhanced }
+        if capacityConfig.sectorMode == .audio2352 { return .audioCdStandard }
+        return .standardData
+    }
 
     var currentFolder: DiscFolder {
         DiscTreeManager.findFolder(root: rootFolder, folderId: currentFolderId) ?? rootFolder
@@ -83,7 +95,9 @@ struct DiscProjectUiState {
     }
 
     var displayedEntries: [DiscEntry] {
-        if capacityConfig.sectorMode == .audio2352 {
+        let isAudioOrderedFolder = capacityConfig.sectorMode == .audio2352 ||
+            (isMixedAudioDataProject && currentFolder.name.equalsIgnoreCase("AUDIO_TRACKS"))
+        if isAudioOrderedFolder {
             return currentFolder.children
         }
         return DiscTreeManager.sortEntries(
@@ -103,12 +117,31 @@ struct DiscProjectUiState {
             root: rootFolder,
             fsConfig: fsConfig,
             capacityConfig: capacityConfig,
-            bootConfig: bootConfig
+            bootConfig: bootConfig,
+            isMixedAudioDataProject: isMixedAudioDataProject
+        )
+    }
+
+    var compressionEstimate: DiscCompressionEstimate {
+        CapacityCalculator.estimateCompression(
+            root: rootFolder,
+            sectorMode: capacityConfig.sectorMode,
+            manualRatioPercent: manualCompressionRatioPercent,
+            isMixedAudioDataProject: isMixedAudioDataProject
         )
     }
 
     var validationIssues: [FilenameValidationIssue] {
-        if capacityConfig.sectorMode == .audio2352 { return [] }
+        if isMixedAudioDataProject {
+            let part = AudioCdEngine.collectMixedDataAndAudio(root: rootFolder)
+            return FilenameValidator.validateTree(root: part.dataRoot, fsConfig: fsConfig)
+        }
+        if capacityConfig.sectorMode == .audio2352 {
+            if audioCdMetadata.isEnhancedCdExtra, let extraRoot = AudioCdEngine.collectEnhancedExtraDataRoot(root: rootFolder) {
+                return FilenameValidator.validateTree(root: extraRoot, fsConfig: fsConfig)
+            }
+            return []
+        }
         return FilenameValidator.validateTree(root: rootFolder, fsConfig: fsConfig)
     }
 
@@ -128,11 +161,11 @@ struct DiscProjectUiState {
             if name.isBlank { return true }
             if name.lowercased().hasPrefix("untitled") { return true }
             if name == "New Disc Project" { return true }
-            if includeAudio && name == "Audio CD (CD-DA)" { return true }
+            if includeAudio && (name.lowercased().hasPrefix("audio cd") || name.lowercased().hasPrefix("audio / data")) { return true }
             return false
         }
         let rawCandidate: String
-        if capacityConfig.sectorMode == .audio2352 {
+        if capacityConfig.sectorMode == .audio2352 || isMixedAudioDataProject {
             let fromAlbum = audioCdMetadata.albumTitle.isBlank
                 ? (isPlaceholder(projectName, includeAudio: true) ? "" : projectName)
                 : audioCdMetadata.albumTitle
@@ -158,7 +191,8 @@ struct DiscProjectUiState {
                 publisherId: metadata.publisherId,
                 audioCdMeta: audioCdMetadata,
                 trackMetaMap: trackMetadataMap,
-                projectName: projectName
+                projectName: projectName,
+                templateId: activeTemplate?.id
             )
         } else {
             updatedCue = cueSheetText
@@ -177,7 +211,8 @@ struct DiscProjectUiState {
         publisherId: String,
         audioCdMeta: AudioCdDiscMetadata = AudioCdDiscMetadata(),
         trackMetaMap: [String: AudioTrackMetadata] = [:],
-        projectName: String = ""
+        projectName: String = "",
+        templateId: DiscTemplateId? = nil
     ) -> String {
         if fsConfig.outputFormat != .binCue { return "" }
 
@@ -190,6 +225,33 @@ struct DiscProjectUiState {
         if baseTitle.isBlank { baseTitle = volumeLabel }
 
         let binName = sanitizeFileBaseName(baseTitle) + ".bin"
+
+        if templateId == .audioDataCd {
+            let part = AudioCdEngine.collectMixedDataAndAudio(root: root)
+            let estDataSectors = CapacityCalculator.calculate(
+                root: part.dataRoot,
+                fsConfig: fsConfig,
+                capacityConfig: capacityConfig,
+                bootConfig: BootConfig()
+            ).totalSectorsRequired.coerceAtLeast(300)
+            let dataMode: String
+            switch capacityConfig.sectorMode {
+            case .mode2Form1_2048, .mode2Form2_2324: dataMode = "MODE2/2352"
+            default: dataMode = "MODE1/2352"
+            }
+            return AudioCdEngine.buildMixedAudioDataCueSheet(
+                binFilename: binName,
+                volumeLabel: volumeLabel.isBlank ? baseTitle : volumeLabel,
+                dataTrackMode: dataMode,
+                dataTrackSectors: estDataSectors,
+                dataPregapGapSectors: part.audioTracks.isEmpty ? 0 : 150,
+                audioTrackTitles: part.audioTracks.map { $0.name },
+                audioTrackSectorCounts: part.audioTracks.map { AudioCdEngine.estimateAudioCdTrackSectors(file: $0) },
+                discMeta: audioCdMeta,
+                audioTrackMetaList: part.audioTracks.map { trackMetaMap[$0.id] ?? AudioTrackMetadata() },
+                copyProtectionEnabled: fsConfig.copyProtectionEnabled
+            )
+        }
 
         if capacityConfig.sectorMode == .audio2352 {
             let tracks = AudioCdEngine.collectOrderedAudioTracks(root: root)
@@ -219,6 +281,9 @@ struct DiscProjectUiState {
         case .mode1_2048: mode = "MODE1/2352"
         }
         var text = ""
+        if fsConfig.copyProtectionEnabled {
+            text += "REM COPY_PROTECTION ON\n"
+        }
         text += "FILE \"\(binName)\" BINARY\n"
         text += "  TRACK 01 \(mode)\n"
         text += "    INDEX 01 00:00:00\n"

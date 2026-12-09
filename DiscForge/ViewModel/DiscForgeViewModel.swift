@@ -43,6 +43,8 @@ final class DiscForgeViewModel {
     var explorerStatus: String? = nil
     var isInspecting = false
     var extractionProgress: String? = nil
+    var explorerTaskProgress: ExplorerTaskProgress? = nil
+    var audioPreviewState: AudioPreviewState? = nil
     var checksumResult: ImageChecksumResult? = nil
     var isComputingChecksums = false
     var processingMessage: String? = nil
@@ -56,6 +58,10 @@ final class DiscForgeViewModel {
     var converterSourceFilename: String? = nil
     var converterSourceBytes: Int = 0
     var converterDetectedLayout: DetectedOpticalImageLayout? = nil
+    var converterDescriptorFilename: String? = nil
+    var converterParsedSheet: ParsedCueOrCcdSheet? = nil
+    var converterOptions = DiscConversionOptions()
+    var converterLastReport: DiscConversionReport? = nil
     var converterProgress: Float = 0
     var converterIsConverting = false
     var converterStatus: String? = nil
@@ -84,9 +90,16 @@ final class DiscForgeViewModel {
     @ObservationIgnored var pendingCueText: String? = nil
     @ObservationIgnored var pendingCueFilename: String? = nil
     @ObservationIgnored var activeSectorSource: RandomAccessSectorSource? = nil
+    /// Attached BIN files for multi-file CUE sheets: key (lower-cased filename or "file_idx:N") to (display name, URL).
+    @ObservationIgnored var attachedCueBinUrls: [String: (String, URL)] = [:]
+    @ObservationIgnored var activeExplorerTask: Task<Void, Never>? = nil
+    @ObservationIgnored var audioPreviewTask: Task<Void, Never>? = nil
+    @ObservationIgnored var audioPreviewPlayer: AudioCdPreviewPlayer? = nil
 
     // Tool sources
     @ObservationIgnored var converterSourceURL: URL? = nil
+    @ObservationIgnored var converterDescriptorURL: URL? = nil
+    @ObservationIgnored var converterTask: Task<Void, Never>? = nil
     @ObservationIgnored var discUtilsSourceURL: URL? = nil
 
     init() {
@@ -165,11 +178,13 @@ final class DiscForgeViewModel {
             projectState.statusBanner = "Failed to load template: \(error.friendlyMessage)"
             return
         }
-        let isAudio = template.id == .audioCd
-        let defaultAudioMeta = isAudio
-            ? AudioCdDiscMetadata(albumTitle: "My Audio Album", albumPerformer: "Artist")
-            : AudioCdDiscMetadata()
-        let effectiveProjectName = isAudio ? "My Audio Album" : template.title
+        let defaultAudioMeta: AudioCdDiscMetadata
+        switch template.id {
+        case .audioCd: defaultAudioMeta = AudioCdDiscMetadata(albumTitle: "My Audio Album", albumPerformer: "Artist")
+        case .audioDataCd: defaultAudioMeta = AudioCdDiscMetadata(albumTitle: "Mixed Audio/Data CD", albumPerformer: "Artist")
+        default: defaultAudioMeta = AudioCdDiscMetadata()
+        }
+        let effectiveProjectName = template.id == .audioCd ? "My Audio Album" : template.title
         let initialCue = DiscProjectUiState.buildDefaultCue(
             root: root,
             fsConfig: template.defaultFileSystem,
@@ -178,7 +193,8 @@ final class DiscForgeViewModel {
             publisherId: projectState.metadata.publisherId,
             audioCdMeta: defaultAudioMeta,
             trackMetaMap: [:],
-            projectName: effectiveProjectName
+            projectName: effectiveProjectName,
+            templateId: template.id
         )
 
         var next = projectState
@@ -228,6 +244,12 @@ final class DiscForgeViewModel {
         projectState = next.withSyncedCue(next.rootFolder)
     }
 
+    func setManualCompressionRatio(_ percent: Int?) {
+        var next = projectState
+        next.manualCompressionRatioPercent = percent?.coerceIn(1, 100)
+        projectState = next
+    }
+
     func updateMetadata(_ transform: (DiscMetadata) -> DiscMetadata) {
         let state = projectState
         let updatedMeta = transform(state.metadata)
@@ -252,6 +274,98 @@ final class DiscForgeViewModel {
         projectState = next.withSyncedCue(state.rootFolder, banner: "Updated Audio CD metadata & subcodes")
     }
 
+    func toggleEnhancedCdExtra(_ enabled: Bool) {
+        let state = projectState
+        var nextRoot = state.rootFolder
+        if enabled {
+            let hasExtras = nextRoot.children.contains { entry in
+                if case .folder(let f) = entry {
+                    return f.name.equalsIgnoreCase("EXTRAS_DATA") || f.name.equalsIgnoreCase("DATA")
+                }
+                return false
+            }
+            if !hasExtras {
+                nextRoot = DiscTreeManager.createSubfolder(root: nextRoot, parentId: "root", name: "EXTRAS_DATA")
+            }
+        } else {
+            var toRemove = [String]()
+            for entry in nextRoot.children {
+                if case .folder(let f) = entry, f.name.equalsIgnoreCase("EXTRAS_DATA") {
+                    toRemove.append(f.id)
+                }
+            }
+            for id in toRemove {
+                nextRoot = DiscTreeManager.removeEntry(root: nextRoot, entryId: id)
+            }
+        }
+        var next = state
+        next.audioCdMetadata.isEnhancedCdExtra = enabled
+        if DiscTreeManager.findFolder(root: nextRoot, folderId: state.currentFolderId) == nil {
+            next.currentFolderId = "root"
+        }
+        next.cueManuallyEdited = false
+        projectState = next.withSyncedCue(
+            nextRoot,
+            banner: enabled ? "Enhanced CD-Extra session enabled (EXTRAS_DATA/)" : "Enhanced CD-Extra disabled & EXTRAS_DATA/ removed"
+        )
+    }
+
+    private func projectAudioTracks(_ state: DiscProjectUiState) -> [DiscFile] {
+        if state.isMixedAudioDataProject {
+            return AudioCdEngine.collectMixedDataAndAudio(root: state.rootFolder).audioTracks
+        }
+        return AudioCdEngine.collectOrderedAudioTracks(root: state.rootFolder)
+    }
+
+    func applyBatchPregapPreset(pauseFrames: Int) {
+        let state = projectState
+        let safePause = pauseFrames.coerceAtLeast(0)
+        let audioTracks = projectAudioTracks(state)
+        var next = state
+        for file in audioTracks {
+            var cur = next.trackMetadataMap[file.id] ?? AudioTrackMetadata()
+            cur.index00PauseFrames = safePause
+            next.trackMetadataMap[file.id] = cur
+        }
+        let label = safePause == 0 ? "Gapless (0s)" : String(format: "%.1fs pause", Double(safePause) / 75.0)
+        next.cueManuallyEdited = false
+        projectState = next.withSyncedCue(state.rootFolder, banner: "Applied \(label) pregap to \(audioTracks.count) track(s)")
+    }
+
+    func autoTagAudioTracksFromFilenames() {
+        let state = projectState
+        let audioTracks = projectAudioTracks(state)
+        if audioTracks.isEmpty { return }
+        var next = state
+        for file in audioTracks {
+            var cur = next.trackMetadataMap[file.id] ?? AudioTrackMetadata()
+            let parsed = AudioCdEngine.parseTrackMetadataFromFilename(filename: file.name)
+            cur.title = parsed.title
+            if !parsed.artist.isBlank { cur.performer = parsed.artist }
+            next.trackMetadataMap[file.id] = cur
+        }
+        next.cueManuallyEdited = false
+        projectState = next.withSyncedCue(state.rootFolder, banner: "Auto-tagged CD-TEXT for \(audioTracks.count) track(s)")
+    }
+
+    func toggleBatchCopyPermitFlag() {
+        let state = projectState
+        let audioTracks = projectAudioTracks(state)
+        if audioTracks.isEmpty { return }
+        let allHaveDcp = audioTracks.allSatisfy { (state.trackMetadataMap[$0.id]?.flags ?? []).contains(.dcp) }
+        var next = state
+        for file in audioTracks {
+            var cur = next.trackMetadataMap[file.id] ?? AudioTrackMetadata()
+            if allHaveDcp { cur.flags.remove(.dcp) } else { cur.flags.insert(.dcp) }
+            next.trackMetadataMap[file.id] = cur
+        }
+        next.cueManuallyEdited = false
+        projectState = next.withSyncedCue(
+            state.rootFolder,
+            banner: allHaveDcp ? "Cleared DCP Copy-Permit flag on tracks" : "Enabled DCP Copy-Permit on \(audioTracks.count) track(s)"
+        )
+    }
+
     func updateAudioTrackMetadata(fileId: String, meta: AudioTrackMetadata) {
         let state = projectState
         var next = state
@@ -271,7 +385,8 @@ final class DiscForgeViewModel {
                 publisherId: next.metadata.publisherId,
                 audioCdMeta: next.audioCdMetadata,
                 trackMetaMap: next.trackMetadataMap,
-                projectName: next.projectName
+                projectName: next.projectName,
+                templateId: next.activeTemplate?.id
             )
         }
         return result
@@ -640,17 +755,147 @@ final class DiscForgeViewModel {
         return root
     }
 
+    private func folderNamed(_ name: String, in root: DiscFolder) -> DiscFolder? {
+        for entry in root.children {
+            if case .folder(let f) = entry, f.name.equalsIgnoreCase(name) { return f }
+        }
+        return nil
+    }
+
+    private func resolveDataTargetFolderId(_ state: DiscProjectUiState) -> String {
+        let current = state.currentFolder
+        if state.isMixedAudioDataProject {
+            if current.id == "root" || current.name.equalsIgnoreCase("AUDIO_TRACKS") {
+                return folderNamed("DATA", in: state.rootFolder)?.id ?? "root"
+            }
+            return state.currentFolderId
+        }
+        if state.capacityConfig.sectorMode == .audio2352 && state.audioCdMetadata.isEnhancedCdExtra && current.id == "root" {
+            for entry in state.rootFolder.children {
+                if case .folder(let f) = entry, f.name.equalsIgnoreCase("EXTRAS_DATA") || f.name.equalsIgnoreCase("DATA") {
+                    return f.id
+                }
+            }
+            return "root"
+        }
+        return state.currentFolderId
+    }
+
+    private func ensureSpecialFolder(_ root: DiscFolder, _ folderName: String) -> (DiscFolder, String) {
+        if let existing = folderNamed(folderName, in: root) { return (root, existing.id) }
+        let updatedRoot = DiscTreeManager.createSubfolder(root: root, parentId: "root", name: folderName)
+        let createdId = folderNamed(folderName, in: updatedRoot)?.id ?? "root"
+        return (updatedRoot, createdId)
+    }
+
+    /// Resolves the folder that data (non-audio) additions should go to; creates DATA/ in mixed-mode projects.
+    private func resolveDataTargetAndRoot(_ snap: DiscProjectUiState) -> (root: DiscFolder, targetId: String) {
+        var workingRoot = snap.rootFolder
+        if snap.isMixedAudioDataProject {
+            let resolved = resolveDataTargetFolderId(snap)
+            if resolved == "root" {
+                let (r, dataId) = ensureSpecialFolder(workingRoot, "DATA")
+                workingRoot = r
+                return (workingRoot, dataId)
+            }
+            return (workingRoot, resolved)
+        }
+        return (workingRoot, resolveDataTargetFolderId(snap))
+    }
+
+    private func finalDataTarget(_ state: DiscProjectUiState, fallbackTargetId: String) -> (root: DiscFolder, targetId: String) {
+        if state.isMixedAudioDataProject &&
+            (state.currentFolder.id == "root" || state.currentFolder.name.equalsIgnoreCase("AUDIO_TRACKS")) {
+            let (r, dataId) = ensureSpecialFolder(state.rootFolder, "DATA")
+            return (r, dataId)
+        }
+        return (state.rootFolder, fallbackTargetId)
+    }
+
+    func addAudioTracksFromURLs(_ urls: [URL]) {
+        if urls.isEmpty { return }
+        Task {
+            processingMessage = "Processing..... Adding \(urls.count) audio track(s)..."
+            defer { processingMessage = nil }
+            let initialState = projectState
+            var workingRoot = initialState.rootFolder
+            let targetId: String
+            if initialState.isMixedAudioDataProject {
+                let (r, id) = ensureSpecialFolder(workingRoot, "AUDIO_TRACKS")
+                workingRoot = r
+                targetId = id
+            } else if initialState.capacityConfig.sectorMode == .audio2352 {
+                targetId = "root"
+            } else {
+                targetId = resolveDataTargetFolderId(initialState)
+            }
+
+            let files: [DiscEntry] = urls.map { .file(FileImportHelper.resolveFile(url: $0, parentId: targetId)) }
+            let conflicts = DiscTreeManager.findConflictingNames(root: workingRoot, targetFolderId: targetId, incoming: files)
+            var perEntryActions = [String: FileConflictAction]()
+            var batchAction: FileConflictAction? = nil
+            let targetName = DiscTreeManager.findFolder(root: workingRoot, folderId: targetId)?.name ?? "AUDIO_TRACKS"
+            for (idx, conflictName) in conflicts.enumerated() {
+                let chosen: FileConflictAction
+                if let batch = batchAction {
+                    chosen = batch
+                } else {
+                    let decision = await requestConflictDecision(
+                        filename: conflictName,
+                        targetLocation: targetName,
+                        detailMessage: "\"\(conflictName)\" already exists in audio tracks. Choose Overwrite, Copy, or Cancel.",
+                        remainingConflictCount: max(conflicts.count - idx - 1, 0)
+                    )
+                    if decision.applyToAll { batchAction = decision.action }
+                    chosen = decision.action
+                }
+                perEntryActions[conflictName.lowercased()] = chosen
+            }
+            let addedCount = files.filter { entry in
+                let action = perEntryActions[entry.name.lowercased()]
+                return action == nil || action != .cancel
+            }.count
+
+            let state = projectState
+            var baseRoot = state.rootFolder
+            var finalTargetId = targetId
+            if state.isMixedAudioDataProject {
+                let (r, id) = ensureSpecialFolder(baseRoot, "AUDIO_TRACKS")
+                baseRoot = r
+                finalTargetId = id
+            }
+            let newRoot = DiscTreeManager.addEntriesToFolder(
+                root: baseRoot,
+                targetFolderId: finalTargetId,
+                newEntries: files,
+                perEntryActions: perEntryActions
+            )
+            let destNote = state.isMixedAudioDataProject ? " to AUDIO_TRACKS/" : ""
+            let banner: String
+            if conflicts.isEmpty {
+                banner = "Added \(files.count) audio track(s)\(destNote)"
+            } else if addedCount == 0 {
+                banner = "Cancelled adding conflicting track(s)"
+            } else {
+                banner = "Processed \(files.count) audio track(s)\(destNote) (\(addedCount) applied)"
+            }
+            projectState = state.withSyncedCue(newRoot, banner: banner)
+        }
+    }
+
     func addFilesFromURLs(_ urls: [URL]) {
         if urls.isEmpty { return }
         Task {
             processingMessage = "Processing..... Adding \(urls.count) file(s)..."
-            let targetId = projectState.currentFolderId
+            let snap = projectState
+            let resolvedTarget = resolveDataTargetAndRoot(snap)
+            let targetId = resolvedTarget.targetId
             let files: [DiscEntry] = urls.map { .file(FileImportHelper.resolveFile(url: $0, parentId: targetId)) }
-            let currentRoot = projectState.rootFolder
+            let currentRoot = resolvedTarget.root
             let conflicts = DiscTreeManager.findConflictingNames(root: currentRoot, targetFolderId: targetId, incoming: files)
             var perEntryActions = [String: FileConflictAction]()
             var batchAction: FileConflictAction? = nil
-            let targetName = DiscTreeManager.findFolder(root: currentRoot, folderId: targetId)?.name ?? "ROOT"
+            let targetName = DiscTreeManager.findFolder(root: currentRoot, folderId: targetId)?.name ?? "DATA"
 
             for (idx, conflictName) in conflicts.enumerated() {
                 let chosen: FileConflictAction
@@ -675,39 +920,46 @@ final class DiscForgeViewModel {
             }.count
 
             let state = projectState
+            let target = finalDataTarget(state, fallbackTargetId: targetId)
             var newRoot = DiscTreeManager.addEntriesToFolder(
-                root: state.rootFolder,
-                targetFolderId: targetId,
+                root: target.root,
+                targetFolderId: target.targetId,
                 newEntries: files,
                 perEntryActions: perEntryActions
             )
             newRoot = regenerateVcdIfNeeded(newRoot, state: state)
+            let isDataDest = DiscTreeManager.findFolder(root: newRoot, folderId: target.targetId)?.name.equalsIgnoreCase("DATA") ?? false
+            let destNote = (state.isMixedAudioDataProject && isDataDest) ? " to DATA/" : ""
             let banner: String
             if conflicts.isEmpty {
-                banner = "Added \(files.count) file(s)"
+                banner = "Added \(files.count) file(s)\(destNote)"
             } else if addedCount == 0 {
                 banner = "Cancelled adding conflicting file(s)"
             } else {
-                banner = "Processed \(files.count) file(s) (\(addedCount) applied)"
+                banner = "Processed \(files.count) file(s)\(destNote) (\(addedCount) applied)"
             }
-            projectState = state.withSyncedCue(newRoot, banner: banner)
+            var nextState = state
+            nextState.currentFolderId = target.targetId
+            projectState = nextState.withSyncedCue(newRoot, banner: banner)
             processingMessage = nil
         }
     }
 
     func importFolderFromURL(_ folderURL: URL) {
         Task {
-            let targetId = projectState.currentFolderId
+            let snap = projectState
+            let resolvedTarget = resolveDataTargetAndRoot(snap)
+            let targetId = resolvedTarget.targetId
             processingMessage = "Processing..... Reading folder contents..."
             do {
                 let imported = try await FileImportHelper.importFolderTree(url: folderURL, targetParentId: targetId)
-                let currentRoot = projectState.rootFolder
+                let currentRoot = resolvedTarget.root
                 let existing = DiscTreeManager.findEntryInFolderByName(root: currentRoot, folderId: targetId, name: imported.name)
                 var action = FileConflictAction.overwrite
                 if existing != nil {
                     let decision = await requestConflictDecision(
                         filename: imported.name,
-                        targetLocation: DiscTreeManager.findFolder(root: currentRoot, folderId: targetId)?.name ?? "ROOT",
+                        targetLocation: DiscTreeManager.findFolder(root: currentRoot, folderId: targetId)?.name ?? "DATA",
                         detailMessage: "Folder \"\(imported.name)\" already exists in this CD directory. Choose Overwrite, Copy, or Cancel."
                     )
                     action = decision.action
@@ -718,21 +970,25 @@ final class DiscForgeViewModel {
                     return
                 }
                 let state = projectState
+                let target = finalDataTarget(state, fallbackTargetId: targetId)
                 var newRoot = DiscTreeManager.addEntriesToFolder(
-                    root: state.rootFolder,
-                    targetFolderId: targetId,
+                    root: target.root,
+                    targetFolderId: target.targetId,
                     newEntries: [.folder(imported)],
                     conflictAction: action
                 )
                 newRoot = regenerateVcdIfNeeded(newRoot, state: state)
+                let isDataDest = DiscTreeManager.findFolder(root: newRoot, folderId: target.targetId)?.name.equalsIgnoreCase("DATA") ?? false
+                let destNote = (state.isMixedAudioDataProject && isDataDest) ? " into DATA/" : ""
                 var next = state
-                next.rootFolder = newRoot
+                next.currentFolderId = target.targetId
+                let msg: String
                 if action == .copy && existing != nil {
-                    next.statusBanner = "Copied folder '\(imported.name)'"
+                    msg = "Copied folder '\(imported.name)'\(destNote)"
                 } else {
-                    next.statusBanner = "Imported folder '\(imported.name)'"
+                    msg = "Imported folder '\(imported.name)'\(destNote)"
                 }
-                projectState = next
+                projectState = next.withSyncedCue(newRoot, banner: msg)
             } catch {
                 projectState.statusBanner = "Folder import failed: \(error.friendlyMessage)"
             }
@@ -744,29 +1000,38 @@ final class DiscForgeViewModel {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanName = trimmed.isEmpty ? "New Folder" : trimmed
         let state = projectState
-        let existing = DiscTreeManager.findEntryInFolderByName(root: state.rootFolder, folderId: state.currentFolderId, name: cleanName)
+        let resolvedTarget = resolveDataTargetAndRoot(state)
+        let workingRoot = resolvedTarget.root
+        let targetId = resolvedTarget.targetId
+        let existing = DiscTreeManager.findEntryInFolderByName(root: workingRoot, folderId: targetId, name: cleanName)
         if existing == nil {
-            var next = projectState
-            next.rootFolder = DiscTreeManager.createSubfolder(root: next.rootFolder, parentId: next.currentFolderId, name: cleanName)
-            projectState = next
+            let s0 = projectState
+            let target = finalDataTarget(s0, fallbackTargetId: targetId)
+            let newRoot = DiscTreeManager.createSubfolder(root: target.root, parentId: target.targetId, name: cleanName)
+            var next = s0
+            next.currentFolderId = target.targetId
+            projectState = next.withSyncedCue(newRoot)
             return
         }
         Task {
             let decision = await requestConflictDecision(
                 filename: cleanName,
-                targetLocation: DiscTreeManager.findFolder(root: state.rootFolder, folderId: state.currentFolderId)?.name ?? "ROOT",
+                targetLocation: DiscTreeManager.findFolder(root: workingRoot, folderId: targetId)?.name ?? "DATA",
                 detailMessage: "\"\(cleanName)\" already exists in this folder. Choose Overwrite, Copy, or Cancel."
             )
             if decision.action == .cancel { return }
-            var s = projectState
-            let newFolder = DiscFolder(id: "dir_\(UUID().uuidString)", name: cleanName, parentId: s.currentFolderId)
-            s.rootFolder = DiscTreeManager.addEntriesToFolder(
-                root: s.rootFolder,
-                targetFolderId: s.currentFolderId,
+            let s = projectState
+            let target = finalDataTarget(s, fallbackTargetId: targetId)
+            let newFolder = DiscFolder(id: "dir_\(UUID().uuidString)", name: cleanName, parentId: target.targetId)
+            let newRoot = DiscTreeManager.addEntriesToFolder(
+                root: target.root,
+                targetFolderId: target.targetId,
                 newEntries: [.folder(newFolder)],
                 conflictAction: decision.action
             )
-            projectState = s
+            var next = s
+            next.currentFolderId = target.targetId
+            projectState = next.withSyncedCue(newRoot)
         }
     }
 
@@ -774,7 +1039,21 @@ final class DiscForgeViewModel {
         let state = projectState
         var newRoot = DiscTreeManager.removeEntry(root: state.rootFolder, entryId: entryId)
         newRoot = regenerateVcdIfNeeded(newRoot, state: state)
-        projectState = state.withSyncedCue(newRoot)
+        var next = state
+        if DiscTreeManager.findFolder(root: newRoot, folderId: state.currentFolderId) == nil {
+            next.currentFolderId = "root"
+        }
+        let hasExtrasFolder = newRoot.children.contains { entry in
+            if case .folder(let f) = entry {
+                return f.name.equalsIgnoreCase("EXTRAS_DATA") || f.name.equalsIgnoreCase("DATA")
+            }
+            return false
+        }
+        if state.capacityConfig.sectorMode == .audio2352 && state.audioCdMetadata.isEnhancedCdExtra && !hasExtrasFolder {
+            next.audioCdMetadata.isEnhancedCdExtra = false
+        }
+        next.cueManuallyEdited = false
+        projectState = next.withSyncedCue(newRoot)
     }
 
     func renameEntry(_ entryId: String, newName: String) {
@@ -877,11 +1156,19 @@ final class DiscForgeViewModel {
 
     func clearWorkspace() {
         var state = projectState
-        state.rootFolder = DiscFolder(id: "root", name: "ROOT", parentId: nil)
+        let emptyRoot = DiscFolder(id: "root", name: "ROOT", parentId: nil)
+        var restoredRoot = emptyRoot
+        if state.isMixedAudioDataProject {
+            let (r1, _) = ensureSpecialFolder(emptyRoot, "DATA")
+            let (r2, _) = ensureSpecialFolder(r1, "AUDIO_TRACKS")
+            restoredRoot = r2
+        }
         state.currentFolderId = "root"
         state.searchQuery = ""
-        state.statusBanner = "Workspace cleared"
-        projectState = state
+        state.trackMetadataMap = [:]
+        state.audioCdMetadata.isEnhancedCdExtra = false
+        state.cueManuallyEdited = false
+        projectState = state.withSyncedCue(restoredRoot, banner: "Workspace cleared")
     }
 
     // MARK: - CUE sheet editing
@@ -899,9 +1186,10 @@ final class DiscForgeViewModel {
             capacityConfig: state.capacityConfig,
             volumeLabel: state.metadata.volumeLabel,
             publisherId: state.metadata.publisherId,
-            audioCdMeta: AudioCdDiscMetadata(),
-            trackMetaMap: [:],
-            projectName: ""
+            audioCdMeta: state.audioCdMetadata,
+            trackMetaMap: state.trackMetadataMap,
+            projectName: state.projectName,
+            templateId: state.activeTemplate?.id
         )
         state.cueManuallyEdited = false
         state.statusBanner = "CUE sheet synced from current project tracks"
@@ -943,7 +1231,11 @@ final class DiscForgeViewModel {
                 fsConfig: state.fsConfig,
                 capacityConfig: state.capacityConfig,
                 volumeLabel: state.metadata.volumeLabel,
-                publisherId: state.metadata.publisherId
+                publisherId: state.metadata.publisherId,
+                audioCdMeta: state.audioCdMetadata,
+                trackMetaMap: state.trackMetadataMap,
+                projectName: state.projectName,
+                templateId: state.activeTemplate?.id
             )
         } else {
             text = state.cueSheetText
@@ -1029,7 +1321,14 @@ final class DiscForgeViewModel {
         let state = projectState
         let isAudioCd = state.capacityConfig.sectorMode == .audio2352
         let taskId = "build_\(nowMillis())"
-        let jobTitle = isAudioCd ? "Building Audio CD (\(binDisplayName))" : "Mastering \(state.projectName)"
+        let jobTitle: String
+        if state.isMixedAudioDataProject {
+            jobTitle = "Building Mixed Audio/Data CD (\(binDisplayName))"
+        } else if isAudioCd {
+            jobTitle = "Building Audio CD (\(binDisplayName))"
+        } else {
+            jobTitle = "Mastering \(state.projectName)"
+        }
 
         isBuildDialogMinimized = false
         activeBuildTask?.cancel()
@@ -1098,7 +1397,8 @@ final class DiscForgeViewModel {
                 binFilenameForCue: binFinalName,
                 customCueSheetText: customCue,
                 audioCdMetadata: state.audioCdMetadata,
-                trackMetadataMap: state.trackMetadataMap
+                trackMetadataMap: state.trackMetadataMap,
+                authoringMode: state.authoringMode
             )
             for try await progress in stream {
                 buildProgress = progress
@@ -1133,21 +1433,6 @@ final class DiscForgeViewModel {
                     }
                 }
 
-                let stats = state.capacityStats
-                recentProjects = storageRepo.saveRecentProject(
-                    RecentProjectRecord(
-                        id: state.projectId,
-                        projectName: state.projectName,
-                        volumeLabel: state.metadata.volumeLabel,
-                        filesystemSummary: state.fsConfig.summaryLabel(),
-                        mediaPresetName: state.capacityConfig.mediaPreset.displayName,
-                        templateName: state.activeTemplate?.title,
-                        fileCount: stats.fileCount,
-                        usedBytes: stats.usedDataBytes,
-                        updatedAtMillis: nowMillis(),
-                        lastOutputUri: outputURL.absoluteString
-                    )
-                )
                 finishBackgroundTask(
                     taskId: taskId,
                     title: isAudioCd ? "Audio CD Completed" : "Disc Image Completed",
@@ -1269,6 +1554,9 @@ final class DiscForgeViewModel {
 
     func clearExtractionMessage() {
         extractionProgress = nil
+        if explorerTaskProgress?.isRunning != true {
+            explorerTaskProgress = nil
+        }
     }
 
     func clearStatusBanner() {
