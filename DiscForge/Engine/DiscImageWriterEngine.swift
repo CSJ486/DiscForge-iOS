@@ -77,7 +77,8 @@ final class DiscImageWriterEngine {
         binFilenameForCue: String = "disc_image.bin",
         customCueSheetText: String? = nil,
         audioCdMetadata: AudioCdDiscMetadata = AudioCdDiscMetadata(),
-        trackMetadataMap: [String: AudioTrackMetadata] = [:]
+        trackMetadataMap: [String: AudioTrackMetadata] = [:],
+        authoringMode: DiscAuthoringMode = .standardData
     ) -> AsyncThrowingStream<ImageCreationProgress, Error> {
         return AsyncThrowingStream { continuation in
             let task = Task {
@@ -94,6 +95,7 @@ final class DiscImageWriterEngine {
                         customCueSheetText: customCueSheetText,
                         audioCdMetadata: audioCdMetadata,
                         trackMetadataMap: trackMetadataMap,
+                        authoringMode: authoringMode,
                         emit: { continuation.yield($0) }
                     )
                     continuation.finish()
@@ -117,6 +119,7 @@ final class DiscImageWriterEngine {
         customCueSheetText: String?,
         audioCdMetadata: AudioCdDiscMetadata,
         trackMetadataMap: [String: AudioTrackMetadata],
+        authoringMode: DiscAuthoringMode,
         emit: (ImageCreationProgress) -> Void
     ) async throws {
         let isBinCue = fsConfig.outputFormat == .binCue
@@ -125,6 +128,7 @@ final class DiscImageWriterEngine {
         if isBinCue && capacityConfig.sectorMode == .audio2352 {
             try await writeAudioCd(
                 root: root,
+                fsConfig: fsConfig,
                 metadata: metadata,
                 bufferedOut: bufferedOut,
                 cueOutputStream: cueOutputStream,
@@ -132,10 +136,21 @@ final class DiscImageWriterEngine {
                 customCueSheetText: customCueSheetText,
                 audioCdMetadata: audioCdMetadata,
                 trackMetadataMap: trackMetadataMap,
+                authoringMode: authoringMode,
                 emit: emit
             )
             return
         }
+
+        var mixedDataRoot: DiscFolder? = nil
+        var mixedAudioTracks = [DiscFile]()
+        if isBinCue && authoringMode == .mixedAudioData {
+            let part = AudioCdEngine.collectMixedDataAndAudio(root: root)
+            mixedDataRoot = part.dataRoot
+            mixedAudioTracks = part.audioTracks
+        }
+        let effectiveRoot = mixedDataRoot ?? root
+        let hasMixedAudio = !mixedAudioTracks.isEmpty
 
         let physicalSectorSize = isBinCue ? 2352 : SECTOR_SIZE
 
@@ -146,7 +161,7 @@ final class DiscImageWriterEngine {
         var nextUniqueId = 16
 
         let rootPlanned = PlannedDir(
-            folder: root,
+            folder: effectiveRoot,
             parent: nil,
             dirNumber: nextDirNum,
             isoName: "",
@@ -405,38 +420,58 @@ final class DiscImageWriterEngine {
         let trailingAvdpNeeded = usesUdf
         let rawMinSectors = trailingAvdpNeeded ? cursorLba + 1 : cursorLba
         let minImageSectors = (!trailingAvdpNeeded && usesBoot) ? max(rawMinSectors + 16, 150) : rawMinSectors
-        let finalTotalSectors = capacityConfig.fullCapacityPadding
-            ? max(minImageSectors, capacityConfig.totalSectors)
-            : minImageSectors
-        let totalOutputBytes = finalTotalSectors * physicalSectorSize
+        let dataTrackSectorsTarget: Int
+        if hasMixedAudio {
+            dataTrackSectorsTarget = max(minImageSectors, 300)
+        } else if capacityConfig.fullCapacityPadding {
+            dataTrackSectorsTarget = max(minImageSectors, capacityConfig.totalSectors)
+        } else {
+            dataTrackSectorsTarget = minImageSectors
+        }
+        let finalTotalSectors = dataTrackSectorsTarget
+        var estMixedAudioSectors = 0
+        if hasMixedAudio {
+            estMixedAudioSectors = 150
+            for t in mixedAudioTracks { estMixedAudioSectors += AudioCdEngine.estimateAudioCdTrackSectors(file: t) }
+        }
+        let totalOutputBytes = (finalTotalSectors + estMixedAudioSectors) * physicalSectorSize
 
         // 3. Stream sectors sequentially from LBA 0 to finalTotalSectors - 1
         var currentSector = 0
         var bytesWritten = 0
         let sectorMode = capacityConfig.sectorMode
 
+        var reusableRaw2352 = [UInt8](repeating: 0, count: 2352)
+        var lastEmitTime = Date.timeIntervalSinceReferenceDate - 1
+
         func emitSector(_ data2048: [UInt8], _ filenameLabel: String, _ operation: String) throws {
-            try Task.checkCancellation()
+            if (currentSector & 0x1FF) == 0 {
+                try Task.checkCancellation()
+            }
             if isBinCue {
-                let raw = wrapAsRaw2352Sector(data2048: data2048, lba: currentSector, mode: sectorMode)
-                try bufferedOut.write(raw)
+                wrapAsRaw2352SectorInto(data2048: data2048, lba: currentSector, mode: sectorMode, raw: &reusableRaw2352)
+                try bufferedOut.write(reusableRaw2352, offset: 0, length: 2352)
                 bytesWritten += 2352
             } else {
                 try bufferedOut.write(data2048, offset: 0, length: SECTOR_SIZE)
                 bytesWritten += SECTOR_SIZE
             }
             currentSector += 1
-            if currentSector % 128 == 0 || currentSector == finalTotalSectors {
-                emit(
-                    ImageCreationProgress(
-                        currentOperation: operation,
-                        bytesWritten: bytesWritten,
-                        totalBytes: totalOutputBytes,
-                        currentFilename: filenameLabel,
-                        sectorsWritten: currentSector,
-                        totalSectors: finalTotalSectors
+            if (currentSector & 0x7F) == 0 || currentSector == finalTotalSectors {
+                let now = Date.timeIntervalSinceReferenceDate
+                if currentSector == finalTotalSectors || now - lastEmitTime >= 0.12 {
+                    lastEmitTime = now
+                    emit(
+                        ImageCreationProgress(
+                            currentOperation: operation,
+                            bytesWritten: bytesWritten,
+                            totalBytes: max(totalOutputBytes, bytesWritten),
+                            currentFilename: filenameLabel,
+                            sectorsWritten: currentSector,
+                            totalSectors: finalTotalSectors + estMixedAudioSectors
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -478,7 +513,8 @@ final class DiscImageWriterEngine {
                     Iso9660DirectoryBuilder.buildVolumeDescriptor(
                         type: 1, metadata: metadata, totalSectors: finalTotalSectors,
                         pathTableBytes: pathTableBytes, lPathLba: lPathLba, mPathLba: mPathLba,
-                        rootDirLba: rootIso.isoDirLba, rootDirBytes: rootIso.isoDirBytes, isJoliet: false
+                        rootDirLba: rootIso.isoDirLba, rootDirBytes: rootIso.isoDirBytes, isJoliet: false,
+                        copyProtectionEnabled: fsConfig.copyProtectionEnabled
                     ),
                     metadata.volumeLabel,
                     "Writing ISO 9660 Primary Volume Descriptor..."
@@ -495,7 +531,8 @@ final class DiscImageWriterEngine {
                         Iso9660DirectoryBuilder.buildVolumeDescriptor(
                             type: 2, metadata: metadata, totalSectors: finalTotalSectors,
                             pathTableBytes: jPathTableBytes, lPathLba: jLPathLba, mPathLba: jMPathLba,
-                            rootDirLba: rootIso.jolietDirLba, rootDirBytes: rootIso.jolietDirBytes, isJoliet: true
+                            rootDirLba: rootIso.jolietDirLba, rootDirBytes: rootIso.jolietDirBytes, isJoliet: true,
+                            copyProtectionEnabled: fsConfig.copyProtectionEnabled
                         ),
                         metadata.volumeLabel,
                         "Writing Joliet Supplementary Volume Descriptor..."
@@ -702,21 +739,75 @@ final class DiscImageWriterEngine {
                     "Writing Closing UDF Anchor Descriptor..."
                 )
             } else {
-                try padToLba(finalTotalSectors, "Padding disc image capacity...")
+                try padToLba(finalTotalSectors, "Padding Track 01 data boundary...")
+            }
+
+            // Append Mixed-Mode audio tracks 02..N
+            var mixedAudioSectors = [Int]()
+            let mixedDataPregapSectors = hasMixedAudio ? 150 : 0
+            if hasMixedAudio {
+                let silentAudioSector = [UInt8](repeating: 0, count: 2352)
+                for _ in 0..<mixedDataPregapSectors {
+                    try bufferedOut.write(silentAudioSector, offset: 0, length: 2352)
+                }
+                currentSector += mixedDataPregapSectors
+                bytesWritten += mixedDataPregapSectors * 2352
+
+                for (idx, track) in mixedAudioTracks.enumerated() {
+                    try Task.checkCancellation()
+                    let trackNum = idx + 2
+                    emit(
+                        ImageCreationProgress(
+                            currentOperation: String(format: "Encoding Mixed Audio Track %02ld (", trackNum) + track.name + ")...",
+                            bytesWritten: bytesWritten,
+                            totalBytes: max(totalOutputBytes, bytesWritten + 2352),
+                            currentFilename: track.name,
+                            sectorsWritten: currentSector,
+                            totalSectors: max(finalTotalSectors + estMixedAudioSectors, currentSector + 1)
+                        )
+                    )
+                    let secCount = try await AudioCdEngine.writeTrackAsCdDaSectors(
+                        streamResolver: streamResolver,
+                        source: track.source,
+                        filename: track.name,
+                        output: bufferedOut,
+                        onBytesWritten: nil
+                    )
+                    mixedAudioSectors.append(secCount)
+                    currentSector += secCount
+                    bytesWritten += secCount * 2352
+                }
             }
 
             if isBinCue, let cueOut = cueOutputStream {
+                let trackMode: String
+                switch sectorMode {
+                case .mode2Form1_2048, .mode2Form2_2324: trackMode = "MODE2/2352"
+                case .audio2352: trackMode = "AUDIO"
+                case .mode1_2048: trackMode = "MODE1/2352"
+                }
                 let cueContent: String
                 if let custom = customCueSheetText, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     cueContent = AudioCdEngine.patchCueBinFilename(cueText: custom, actualBinFilename: binFilenameForCue)
+                } else if hasMixedAudio {
+                    cueContent = AudioCdEngine.buildMixedAudioDataCueSheet(
+                        binFilename: binFilenameForCue,
+                        volumeLabel: metadata.volumeLabel,
+                        dataTrackMode: trackMode,
+                        dataTrackSectors: finalTotalSectors,
+                        dataPregapGapSectors: mixedDataPregapSectors,
+                        audioTrackTitles: mixedAudioTracks.map { $0.name },
+                        audioTrackSectorCounts: mixedAudioSectors,
+                        discMeta: audioCdMetadata,
+                        audioTrackMetaList: mixedAudioTracks.map { trackMetadataMap[$0.id] ?? AudioTrackMetadata() },
+                        copyProtectionEnabled: fsConfig.copyProtectionEnabled
+                    )
                 } else {
-                    let trackMode: String
-                    switch sectorMode {
-                    case .mode2Form1_2048, .mode2Form2_2324: trackMode = "MODE2/2352"
-                    case .audio2352: trackMode = "AUDIO"
-                    case .mode1_2048: trackMode = "MODE1/2352"
-                    }
                     var text = ""
+                    if fsConfig.copyProtectionEnabled {
+                        text += "REM COPY_PROTECTION ON\n"
+                        text += "REM NOTICE \"Optical copy-protection marker flagged (plain data sectors only)\"\n"
+                    }
                     text += "FILE \"\(binFilenameForCue)\" BINARY\n"
                     text += "  TRACK 01 \(trackMode)\n"
                     text += "    INDEX 01 00:00:00\n"
@@ -732,10 +823,10 @@ final class DiscImageWriterEngine {
                 ImageCreationProgress(
                     currentOperation: "Image generation completed successfully",
                     bytesWritten: bytesWritten,
-                    totalBytes: totalOutputBytes,
+                    totalBytes: max(bytesWritten, 1),
                     currentFilename: metadata.volumeLabel,
                     sectorsWritten: currentSector,
-                    totalSectors: finalTotalSectors,
+                    totalSectors: max(currentSector, 1),
                     isCompleted: true
                 )
             )
@@ -744,10 +835,10 @@ final class DiscImageWriterEngine {
                 ImageCreationProgress(
                     currentOperation: "Image generation cancelled",
                     bytesWritten: bytesWritten,
-                    totalBytes: totalOutputBytes,
+                    totalBytes: max(totalOutputBytes, bytesWritten),
                     currentFilename: "",
                     sectorsWritten: currentSector,
-                    totalSectors: finalTotalSectors,
+                    totalSectors: finalTotalSectors + estMixedAudioSectors,
                     isCancelled: true
                 )
             )
@@ -759,6 +850,7 @@ final class DiscImageWriterEngine {
 
     private func writeAudioCd(
         root: DiscFolder,
+        fsConfig: FileSystemConfig,
         metadata: DiscMetadata,
         bufferedOut: OutputByteStream,
         cueOutputStream: OutputByteStream?,
@@ -766,15 +858,21 @@ final class DiscImageWriterEngine {
         customCueSheetText: String?,
         audioCdMetadata: AudioCdDiscMetadata,
         trackMetadataMap: [String: AudioTrackMetadata],
+        authoringMode: DiscAuthoringMode,
         emit: (ImageCreationProgress) -> Void
     ) async throws {
         let tracks = AudioCdEngine.collectOrderedAudioTracks(root: root)
         if tracks.isEmpty {
             throw DiscForgeError.invalidState("Audio CD requires at least one audio track (.wav, .mp3, .aiff, .m4a, .wma, .flac, .ogg).")
         }
+        var extraDataRoot: DiscFolder? = nil
+        if authoringMode == .audioCdEnhanced && audioCdMetadata.isEnhancedCdExtra {
+            extraDataRoot = AudioCdEngine.collectEnhancedExtraDataRoot(root: root)
+        }
         let cdSector = AudioCdEngine.CD_SECTOR_SIZE
         let estimatedSectorsPerTrack = tracks.map { AudioCdEngine.estimateAudioCdTrackSectors(file: $0) }
-        let estTotalSectors = estimatedSectorsPerTrack.reduce(0, +).coerceAtLeast(150)
+        let estAudioSectors = estimatedSectorsPerTrack.reduce(0, +).coerceAtLeast(150)
+        let estTotalSectors = (estAudioSectors + (extraDataRoot != nil ? 450 : 0)).coerceAtLeast(150)
         let estTotalBytes = estTotalSectors * cdSector
 
         var totalSectorsWritten = 0
@@ -829,11 +927,37 @@ final class DiscImageWriterEngine {
                 )
             }
 
+            var extraDataSectorsWritten = 0
+            let extraDataStartSector = totalSectorsWritten
+            if let extraRoot = extraDataRoot {
+                let zeroFrame = [UInt8](repeating: 0, count: 2352)
+                for _ in 0..<150 {
+                    try bufferedOut.write(zeroFrame, offset: 0, length: 2352)
+                }
+                totalSectorsWritten += 150
+                var extraFs = fsConfig
+                extraFs.preset = .iso9660Joliet
+                extraFs.includeJoliet = true
+                extraFs.includeUdf = false
+                extraDataSectorsWritten = try await writeRawIsoSessionToStream(
+                    root: extraRoot,
+                    fsConfig: extraFs,
+                    sectorMode: .mode1_2048,
+                    metadata: metadata,
+                    bootConfig: BootConfig(),
+                    bufferedOut: bufferedOut,
+                    startingSectorOffset: totalSectorsWritten
+                )
+                totalSectorsWritten += extraDataSectorsWritten
+                totalBytesWritten = totalSectorsWritten * cdSector
+            }
+
             try bufferedOut.flush()
 
             if let cueOut = cueOutputStream {
-                let finalCue: String
-                if let custom = customCueSheetText, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                var finalCue: String
+                let customBlank = (customCueSheetText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if let custom = customCueSheetText, !customBlank {
                     finalCue = AudioCdEngine.patchCueBinFilename(cueText: custom, actualBinFilename: binFilenameForCue)
                 } else {
                     func ifBlank(_ s: String, _ d: String) -> String {
@@ -848,6 +972,16 @@ final class DiscImageWriterEngine {
                         discMeta: audioCdMetadata,
                         trackMetaList: tracks.map { trackMetadataMap[$0.id] ?? AudioTrackMetadata() }
                     )
+                }
+                if extraDataRoot != nil && extraDataSectorsWritten > 0 && customBlank {
+                    let extraTrackNum = tracks.count + 1
+                    var sb = finalCue.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+                    sb += "  REM SESSION 02 (CD-Extra Data)\n"
+                    sb += String(format: "  TRACK %02ld MODE1/2352\n", extraTrackNum)
+                    sb += "    TITLE \"CD-Extra Data\"\n"
+                    sb += "    INDEX 00 \(AudioCdEngine.formatCdMsf(sectorOffset: extraDataStartSector))\n"
+                    sb += "    INDEX 01 \(AudioCdEngine.formatCdMsf(sectorOffset: extraDataStartSector + 150))\n"
+                    finalCue = sb
                 }
                 try cueOut.write(Array(finalCue.utf8))
                 try cueOut.flush()
@@ -971,8 +1105,8 @@ final class DiscImageWriterEngine {
         return rem == 0 ? bytes : bytes.copyOf(bytes.count + (SECTOR_SIZE - rem))
     }
 
-    private func wrapAsRaw2352Sector(data2048: [UInt8], lba: Int, mode: SectorMode) -> [UInt8] {
-        var raw = [UInt8](repeating: 0, count: 2352)
+    private func wrapAsRaw2352SectorInto(data2048: [UInt8], lba: Int, mode: SectorMode, raw: inout [UInt8]) {
+        for i in 0..<2352 { raw[i] = 0 }
         raw[0] = 0x00
         for i in 1...10 { raw[i] = 0xFF }
         raw[11] = 0x00
@@ -985,28 +1119,65 @@ final class DiscImageWriterEngine {
         case .mode1_2048:
             raw[15] = 0x01
             raw.copyBytes(from: data2048, sourceOffset: 0, destOffset: 16, length: SECTOR_SIZE)
-            BinaryPrimitives.putU32LE(buf: &raw, offset: 2064, value: computeEdc(raw, 0, 2064))
+            BinaryPrimitives.putU32LE(buf: &raw, offset: 2064, value: BinaryPrimitives.computeEdc(buf: raw, offset: 0, length: 2064))
         case .mode2Form1_2048, .mode2Form2_2324:
             raw[15] = 0x02
             raw[16] = 0x00; raw[17] = 0x00; raw[18] = 0x08; raw[19] = 0x00
             raw[20] = 0x00; raw[21] = 0x00; raw[22] = 0x08; raw[23] = 0x00
             raw.copyBytes(from: data2048, sourceOffset: 0, destOffset: 24, length: SECTOR_SIZE)
-            BinaryPrimitives.putU32LE(buf: &raw, offset: 2072, value: computeEdc(raw, 16, 2056))
+            BinaryPrimitives.putU32LE(buf: &raw, offset: 2072, value: BinaryPrimitives.computeEdc(buf: raw, offset: 16, length: 2056))
         case .audio2352:
             raw.copyBytes(from: data2048, sourceOffset: 0, destOffset: 0, length: SECTOR_SIZE)
         }
-        return raw
     }
 
-    private func computeEdc(_ buf: [UInt8], _ offset: Int, _ length: Int) -> Int {
-        var edc = 0
-        for i in 0..<length {
-            edc ^= Int(buf[offset + i])
-            for _ in 0..<8 {
-                edc = (edc & 1) != 0 ? (edc >> 1) ^ 0xD801_8001 : (edc >> 1)
+    /// Builds a standalone ISO 9660/Joliet image in memory and appends it to `bufferedOut` as raw 2352-byte sectors.
+    private func writeRawIsoSessionToStream(
+        root: DiscFolder,
+        fsConfig: FileSystemConfig,
+        sectorMode: SectorMode,
+        metadata: DiscMetadata,
+        bootConfig: BootConfig,
+        bufferedOut: OutputByteStream,
+        startingSectorOffset: Int
+    ) async throws -> Int {
+        let temp = MemoryOutputStream()
+        var isoFs = fsConfig
+        isoFs.outputFormat = .iso
+        let stream = writeImage(
+            root: root,
+            fsConfig: isoFs,
+            capacityConfig: DiscCapacityConfig(
+                mediaPreset: .cdR700,
+                totalSectors: 300,
+                sectorMode: .mode1_2048,
+                fullCapacityPadding: false
+            ),
+            metadata: metadata,
+            bootConfig: bootConfig,
+            outputStream: temp
+        )
+        for try await _ in stream { }
+        try Task.checkCancellation()
+
+        let isoBytes = temp.bytes
+        let isoSectors = (isoBytes.count / SECTOR_SIZE).coerceAtLeast(1)
+        let paddedSectors = max(isoSectors, 300)
+        var secBuf = [UInt8](repeating: 0, count: SECTOR_SIZE)
+        var rawBuf = [UInt8](repeating: 0, count: 2352)
+        for i in 0..<paddedSectors {
+            if (i & 0x7F) == 0 {
+                try Task.checkCancellation()
             }
+            for k in 0..<SECTOR_SIZE { secBuf[k] = 0 }
+            let off = i * SECTOR_SIZE
+            if off + SECTOR_SIZE <= isoBytes.count {
+                secBuf.copyBytes(from: isoBytes, sourceOffset: off, destOffset: 0, length: SECTOR_SIZE)
+            }
+            wrapAsRaw2352SectorInto(data2048: secBuf, lba: startingSectorOffset + i, mode: sectorMode, raw: &rawBuf)
+            try bufferedOut.write(rawBuf, offset: 0, length: 2352)
         }
-        return edc & 0xFFFF_FFFF
+        return paddedSectors
     }
 
     private func deduplicateName(base: String, used: inout Set<String>, isDir: Bool, maxLen: Int) -> String {

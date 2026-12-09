@@ -480,7 +480,8 @@ enum Iso9660DirectoryBuilder {
         mPathLba: Int,
         rootDirLba: Int,
         rootDirBytes: Int,
-        isJoliet: Bool
+        isJoliet: Bool,
+        copyProtectionEnabled: Bool = false
     ) -> [UInt8] {
         var sec = [UInt8](repeating: 0, count: BinaryPrimitives.SECTOR_SIZE)
         sec[0] = UInt8(truncatingIfNeeded: type)
@@ -525,8 +526,8 @@ enum Iso9660DirectoryBuilder {
             BinaryPrimitives.putJolietPadded(buf: &sec, offset: 318, length: 128, text: metadata.publisherId)
             BinaryPrimitives.putJolietPadded(buf: &sec, offset: 446, length: 128, text: metadata.publisherId)
             BinaryPrimitives.putJolietPadded(buf: &sec, offset: 574, length: 128, text: isoIfBlank(metadata.applicationId, "DISCFORGE"))
-            BinaryPrimitives.putJolietPadded(buf: &sec, offset: 702, length: 36, text: "")
-            BinaryPrimitives.putJolietPadded(buf: &sec, offset: 739, length: 36, text: "")
+            BinaryPrimitives.putJolietPadded(buf: &sec, offset: 702, length: 36, text: copyProtectionEnabled ? "COPY_PROTECTED;1" : "")
+            BinaryPrimitives.putJolietPadded(buf: &sec, offset: 739, length: 36, text: copyProtectionEnabled ? "ANTI_COPY_FLAG" : "")
             BinaryPrimitives.putJolietPadded(buf: &sec, offset: 776, length: 36, text: "")
         } else {
             BinaryPrimitives.putAsciiPadded(buf: &sec, offset: 190, length: 128, text: isoIfBlank(metadata.volumeLabel.uppercased(), "DISCFORGE"))
@@ -534,6 +535,10 @@ enum Iso9660DirectoryBuilder {
             BinaryPrimitives.putAsciiPadded(buf: &sec, offset: 446, length: 128, text: metadata.publisherId.uppercased())
             BinaryPrimitives.putAsciiPadded(buf: &sec, offset: 574, length: 128, text: isoIfBlank(metadata.applicationId.uppercased(), "DISCFORGE"))
             sec.fill(0x20, from: 702, to: 813) // Copyright / Abstract / Bibliographic File IDs
+            if copyProtectionEnabled {
+                BinaryPrimitives.putAsciiPadded(buf: &sec, offset: 702, length: 37, text: "COPY_PROTECTED_MEDIA;1")
+                BinaryPrimitives.putAsciiPadded(buf: &sec, offset: 739, length: 37, text: "ANTI_COPY_PROTECTED")
+            }
         }
 
         BinaryPrimitives.putIso17DateTime(buf: &sec, offset: 813, millis: metadata.creationTimestampMillis)

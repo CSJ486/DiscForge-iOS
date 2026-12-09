@@ -83,9 +83,9 @@ enum TemplateRepository {
         ),
         DiscTemplateSpec(
             id: .audioCd,
-            title: "Audio CD (CD-DA)",
-            subtitle: "Playable .BIN/.CUE \u{2022} 16-bit WAV & MP3/AIFF/M4A/WMA Convert",
-            description: "Playable Red Book Audio CD creator outputting .BIN/.CUE. Native .wav (16-bit) support plus offline conversion from .mp3, .aiff/.aif, .m4a, .wma, .flac & .ogg.",
+            title: "Audio CD (CD-DA) Enhanced",
+            subtitle: "Playable .BIN/.CUE \u{2022} CD-TEXT, Subcodes & Optional CD-Extra",
+            description: "Enhanced Red Book Audio CD creator outputting .BIN/.CUE with full CD-TEXT, Q-subcodes, pregap control, and optional CD-Extra data session. Native .wav + offline conversion from .mp3, .aiff, .m4a, .wma, .flac & .ogg.",
             category: .cd,
             defaultFileSystem: FileSystemConfig(
                 preset: .iso9660,
@@ -100,13 +100,13 @@ enum TemplateRepository {
                 sectorMode: .audio2352
             ),
             defaultVolumeLabel: "MY_ALBUM",
-            complianceNote: "Native 16-bit 44.1 kHz WAV (.wav). Other audio (.mp3, .aiff/.aif, .m4a, .wma, .flac, .ogg) auto-converts to 16-bit stereo WAV / PCM BIN+CUE tracks. Includes Metadata, Subcodes & .CUE editor."
+            complianceNote: "Enhanced Audio CD: supports 16-bit 44.1 kHz WAV and auto-converted MP3/AIFF/M4A/WMA/FLAC/OGG tracks, extended CD-TEXT (Composer/Arranger/Message), ISRC/MCN subcodes, gapless or 2s pauses, and optional CD-Extra data track."
         ),
         DiscTemplateSpec(
             id: .audioDataCd,
             title: "Audio / Data CD Project",
-            subtitle: "Mixed Track \u{2022} BIN/CUE Guide",
-            description: "Organizes AUDIO_TRACKS/ and DATA/ folders with BIN/CUE raw 2352-byte sector output for track-based optical media.",
+            subtitle: "Mixed-Mode CD \u{2022} Track 01 Data + Tracks 02..N Audio (.BIN/.CUE)",
+            description: "Mixed-Mode optical project combining Track 01 ISO 9660/Joliet DATA/ files & folders with Red Book AUDIO_TRACKS/ into a unified .BIN/.CUE image.",
             category: .cd,
             defaultFileSystem: FileSystemConfig(
                 preset: .iso9660Joliet,
@@ -120,7 +120,7 @@ enum TemplateRepository {
                 totalSectors: DiscMediaPreset.cdR700.defaultSectors
             ),
             defaultVolumeLabel: "MIXED_CD",
-            complianceNote: "Standard .iso files represent a single data track; Audio CDs require BIN/CUE track indexing for PCM audio tracks."
+            complianceNote: "Mixed-Mode CD: Add data files/folders to DATA/ (Track 01) and music tracks to AUDIO_TRACKS/ (Tracks 02..N) to generate a compliant .BIN + .CUE image."
         ),
 
         // DVD Templates

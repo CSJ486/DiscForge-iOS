@@ -355,4 +355,27 @@ enum BinaryPrimitives {
         let ones = value % 10
         return UInt8(truncatingIfNeeded: (tens << 4) | ones)
     }
+
+    // ECMA-130 / Yellow Book Mode 1 & Mode 2 Form 1 EDC CRC-32 (reflected polynomial 0xD8018001)
+    private static let edcTable: [UInt32] = {
+        let poly: UInt32 = 0xD801_8001
+        var table = [UInt32](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var crc = UInt32(i)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ poly : (crc >> 1)
+            }
+            table[i] = crc
+        }
+        return table
+    }()
+
+    static func computeEdc(buf: [UInt8], offset: Int, length: Int) -> Int {
+        var edc: UInt32 = 0
+        for i in 0..<length {
+            let b = UInt32(buf[offset + i])
+            edc = (edc >> 8) ^ edcTable[Int((edc ^ b) & 0xFF)]
+        }
+        return Int(edc)
+    }
 }

@@ -27,9 +27,6 @@ enum AudioRipperEncoder {
         case .flac:
             try ripAsFlac(sectorSource: sectorSource, track: track, totalPcmBytes: totalPcmBytes,
                           albumTitle: albumTitle, output: output, onProgress: onProgress)
-        case .mp3_320:
-            try ripAsMp3320(sectorSource: sectorSource, track: track, totalPcmBytes: totalPcmBytes,
-                            albumTitle: albumTitle, output: output, onProgress: onProgress)
         }
         try output.flush()
     }
@@ -278,334 +275,138 @@ enum AudioRipperEncoder {
         return crc & 0xFFFF
     }
 
-    // MARK: - MP3 (MPEG-1 Layer III, 320 kbps CBR)
+    // MARK: - Size estimate, playlist and ZIP export
 
-    private static func ripAsMp3320(
-        sectorSource: RandomAccessSectorSource,
-        track: InspectedAudioTrack,
-        totalPcmBytes: Int,
+    static func estimateRippedWavSizeBytes(track: InspectedAudioTrack) -> Int {
+        return 44 + track.sectorCount.coerceAtLeast(0) * CD_SECTOR_SIZE
+    }
+
+    static func buildM3uPlaylist(tracks: [InspectedAudioTrack], albumTitle: String, exportedFilenames: [String]) -> String {
+        var sb = "#EXTM3U\n"
+        if !ripIsBlank(albumTitle) {
+            sb += "#PLAYLIST:\(albumTitle)\n"
+        }
+        for (index, track) in tracks.enumerated() {
+            guard index < exportedFilenames.count else { continue }
+            let durationSec = (track.sectorCount / 75).coerceAtLeast(0)
+            let artistPart = track.performer.trimmingCharacters(in: .whitespacesAndNewlines)
+            let titlePart = ripIsBlank(track.title) ? String(format: "Track %02d", track.trackNumber) : track.title
+            let display = artistPart.isEmpty ? titlePart : "\(artistPart) - \(titlePart)"
+            sb += "#EXTINF:\(durationSec),\(display)\n"
+            sb += "\(exportedFilenames[index])\n"
+        }
+        return sb
+    }
+
+    private static func sanitizeEntryStem(_ raw: String) -> String {
+        let bad: Set<Character> = ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"]
+        return String(raw.map { bad.contains($0) ? "_" : $0 }).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func makeUniqueZipEntryName(existingLower: Set<String>, desired: String) -> String {
+        if !existingLower.contains(desired.lowercased()) { return desired }
+        let hasExt = desired.contains(".") && !desired.hasPrefix(".")
+        let stem = hasExt ? desired.substringBeforeLast(".") : desired
+        let ext = hasExt ? "." + desired.substringAfterLast(".") : ""
+        var counter = 1
+        while true {
+            let candidate = "\(stem) (\(counter))\(ext)"
+            if !existingLower.contains(candidate.lowercased()) { return candidate }
+            counter += 1
+        }
+    }
+
+    /// Output stream that forwards to a file while tracking the byte count and CRC-32.
+    private final class CrcCountingOutputStream: OutputByteStream {
+        private let inner: OutputByteStream
+        private(set) var crc = Crc32()
+        private(set) var byteCount = 0
+
+        init(inner: OutputByteStream) { self.inner = inner }
+
+        func write(_ bytes: [UInt8]) throws {
+            crc.update(bytes)
+            byteCount += bytes.count
+            try inner.write(bytes)
+        }
+
+        func write(_ bytes: [UInt8], offset: Int, length: Int) throws {
+            crc.update(bytes, offset: offset, length: length)
+            byteCount += length
+            try inner.write(bytes, offset: offset, length: length)
+        }
+
+        func flush() throws { try inner.flush() }
+        func close() throws { try inner.close() }
+    }
+
+    /// Rips each track to a temporary file, then packs them (STORED) into a ZIP written to `output`,
+    /// optionally with an M3U playlist. Returns the exported entry names.
+    static func ripTracksToZipStream(
+        tracks: [InspectedAudioTrack],
+        format: AudioRipFormat,
         albumTitle: String,
+        includeM3uPlaylist: Bool,
         output: OutputByteStream,
-        onProgress: ((Int, Int) -> Void)?
-    ) throws {
-        try output.write(buildId3v2Tag(track: track, albumTitle: albumTitle))
+        trackSourceProvider: (InspectedAudioTrack) throws -> RandomAccessSectorSource,
+        onProgress: ((_ trackIndex: Int, _ totalTracks: Int, _ trackTitle: String, _ doneBytes: Int, _ totalBytes: Int) -> Void)? = nil
+    ) async throws -> [String] {
+        if tracks.isEmpty {
+            throw DiscForgeError.invalidArgument("No audio tracks selected to rip.")
+        }
+        var totalAllPcmBytes = 0
+        for t in tracks { totalAllPcmBytes += t.sectorCount.coerceAtLeast(1) * CD_SECTOR_SIZE }
+        totalAllPcmBytes = totalAllPcmBytes.coerceAtLeast(1)
 
-        let encoder = Mpeg1Layer3Cbr320Encoder()
-        let startBytePos = track.startSector * CD_SECTOR_SIZE
-        let samplesPerFrame = 1152
-        var pcmChunk = [UInt8](repeating: 0, count: samplesPerFrame * 4)
-        var offsetBytes = 0
+        let zip = ZipStoreWriter(output: output)
+        var usedNamesLower = Set<String>()
+        var exportedNames = [String]()
+        var completedPcmBytes = 0
 
-        while offsetBytes < totalPcmBytes {
+        for (idx, track) in tracks.enumerated() {
             try Task.checkCancellation()
-            for i in 0..<pcmChunk.count { pcmChunk[i] = 0 }
-            let want = min(pcmChunk.count, totalPcmBytes - offsetBytes)
-            var got = 0
-            while got < want {
-                let n = try sectorSource.readRawBytesAt(fileOffset: startBytePos + offsetBytes + got,
-                                                        dest: &pcmChunk, destOff: got, length: want - got)
-                if n <= 0 { break }
-                got += n
-            }
-            if got <= 0 { break }
-            let mp3Frame = encoder.encodeFrame(pcm1152StereoLe: pcmChunk)
-            try output.write(mp3Frame)
-            offsetBytes += got
-            onProgress?(offsetBytes, totalPcmBytes)
-        }
-    }
+            var stem = sanitizeEntryStem(track.title)
+            if stem.isEmpty { stem = String(format: "Track_%02d", track.trackNumber) }
+            let baseName = String(format: "%02d - ", track.trackNumber) + stem + "." + format.fileExtension
+            let uniqueName = makeUniqueZipEntryName(existingLower: usedNamesLower, desired: baseName)
+            usedNamesLower.insert(uniqueName.lowercased())
+            exportedNames.append(uniqueName)
 
-    private static func buildId3v2Tag(track: InspectedAudioTrack, albumTitle: String) -> [UInt8] {
-        var framesOut = [UInt8]()
-        func addTextFrame(_ frameId: String, _ text: String) {
-            if ripIsBlank(text) { return }
-            var payload: [UInt8] = [0x03]
-            payload.append(contentsOf: Array(text.utf8))
-            framesOut.append(contentsOf: Array(frameId.utf8.prefix(4)))
-            let n = payload.count
-            framesOut.append(UInt8(truncatingIfNeeded: (n >> 24) & 0xFF))
-            framesOut.append(UInt8(truncatingIfNeeded: (n >> 16) & 0xFF))
-            framesOut.append(UInt8(truncatingIfNeeded: (n >> 8) & 0xFF))
-            framesOut.append(UInt8(truncatingIfNeeded: n & 0xFF))
-            framesOut.append(0)
-            framesOut.append(0)
-            framesOut.append(contentsOf: payload)
-        }
-        addTextFrame("TIT2", ripIsBlank(track.title) ? "Track \(track.trackNumber)" : track.title)
-        if !ripIsBlank(track.performer) { addTextFrame("TPE1", track.performer) }
-        if !ripIsBlank(albumTitle) { addTextFrame("TALB", albumTitle) }
-        addTextFrame("TRCK", String(format: "%02ld", track.trackNumber))
+            let source = try trackSourceProvider(track)
+            let trackPcmBytes = track.sectorCount.coerceAtLeast(1) * CD_SECTOR_SIZE
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("rip-\(UUID().uuidString).tmp")
+            defer { try? FileManager.default.removeItem(at: tmp) }
 
-        let size = framesOut.count
-        var header: [UInt8] = [0x49, 0x44, 0x33, 3, 0, 0]
-        header.append(UInt8(truncatingIfNeeded: (size >> 21) & 0x7F))
-        header.append(UInt8(truncatingIfNeeded: (size >> 14) & 0x7F))
-        header.append(UInt8(truncatingIfNeeded: (size >> 7) & 0x7F))
-        header.append(UInt8(truncatingIfNeeded: size & 0x7F))
-        return header + framesOut
-    }
-
-    /// ISO 11172-3 style MPEG-1 Layer III (320 kbps CBR, 44.1 kHz stereo) encoder.
-    private final class Mpeg1Layer3Cbr320Encoder {
-        private var ringBuf = [[Double]](repeating: [Double](repeating: 0, count: 512), count: 2)
-        private var ringPos = [Int](repeating: 0, count: 2)
-        private var prevSubband = [[[Double]]](
-            repeating: [[Double]](repeating: [Double](repeating: 0, count: 18), count: 32),
-            count: 2
-        )
-        private var paddingSlotAcc = 0
-
-        private struct QuantizedGrCh {
-            var globalGain: Int
-            var sfBands: [Int]
-            var qVals: [Int]
-        }
-
-        private struct BitWriter {
-            private var data: [UInt8]
-            private var bitPos = 0
-
-            init(capacityBytes: Int) {
-                data = [UInt8](repeating: 0, count: capacityBytes + 8)
-            }
-
-            mutating func writeBits(_ value: Int, _ count: Int) {
-                if count <= 0 { return }
-                var i = count - 1
-                while i >= 0 {
-                    let bit = (value >> i) & 1
-                    let byteIdx = bitPos >> 3
-                    let bitInByte = 7 - (bitPos & 7)
-                    if byteIdx < data.count && bit != 0 {
-                        data[byteIdx] |= UInt8(1 << bitInByte)
+            let fileOut = try FileOutputByteStream(url: tmp)
+            let counting = CrcCountingOutputStream(inner: fileOut)
+            let base = completedPcmBytes
+            do {
+                try await ripTrackToStream(
+                    sectorSource: source, track: track, format: format, albumTitle: albumTitle,
+                    output: counting,
+                    onProgress: { doneInTrack, trackTotal in
+                        let overall = (base + min(doneInTrack, trackTotal)).coerceIn(0, totalAllPcmBytes)
+                        onProgress?(idx, tracks.count, track.title, overall, totalAllPcmBytes)
                     }
-                    bitPos += 1
-                    i -= 1
-                }
+                )
+                try counting.close()
+            } catch {
+                try? counting.close()
+                throw error
             }
-
-            func toByteArray() -> [UInt8] {
-                let len = min((bitPos + 7) / 8, data.count)
-                return Array(data[0..<len])
-            }
+            try zip.addEntry(name: uniqueName, fileURL: tmp, size: counting.byteCount, crc: counting.crc.value)
+            completedPcmBytes += trackPcmBytes
+            onProgress?(idx + 1, tracks.count, track.title, completedPcmBytes.coerceAtMost(totalAllPcmBytes), totalAllPcmBytes)
         }
 
-        private static let SFB_L_STARTS: [Int] = [
-            0, 4, 8, 12, 16, 20, 24, 30, 36, 44, 52, 62, 74, 90, 110, 134, 162, 196, 238, 288, 342, 576
-        ]
-
-        private static let ENWINDOW_APPROX: [Double] = (0..<512).map { i in
-            let x = (Double(i) - 255.5) / 32.0
-            let sinc = abs(x) < 1e-6 ? 1.0 : sin(Double.pi * x) / (Double.pi * x)
-            let hann = 0.5 * (1.0 - cos(2.0 * Double.pi * Double(i) / 511.0))
-            return sinc * hann
+        if includeM3uPlaylist && !exportedNames.isEmpty {
+            var m3uStem = sanitizeEntryStem(albumTitle)
+            if m3uStem.isEmpty { m3uStem = "audio_cd_playlist" }
+            let m3uName = makeUniqueZipEntryName(existingLower: usedNamesLower, desired: m3uStem + ".m3u")
+            let text = buildM3uPlaylist(tracks: tracks, albumTitle: albumTitle, exportedFilenames: exportedNames)
+            try zip.addEntry(name: m3uName, data: Array(text.utf8))
         }
-
-        private static let POLYPHASE_COS: [[Double]] = (0..<32).map { k in
-            (0..<64).map { i in
-                cos((Double(2 * k + 1) * Double(16 + i) * Double.pi) / 64.0)
-            }
-        }
-
-        private static let SINE_WIN_36: [Double] = (0..<36).map { n in
-            sin(Double.pi / 36.0 * (Double(n) + 0.5))
-        }
-
-        private static let MDCT_COS_36: [[Double]] = (0..<18).map { k in
-            (0..<36).map { n in
-                cos((Double.pi / 36.0) * (2.0 * Double(n) + 1.0 + 18.0) * (2.0 * Double(k) + 1.0))
-            }
-        }
-
-        func encodeFrame(pcm1152StereoLe: [UInt8]) -> [UInt8] {
-            let sampleRate = AudioRipperEncoder.SAMPLE_RATE
-            paddingSlotAcc += 39_600
-            var padding = 0
-            if paddingSlotAcc >= sampleRate {
-                paddingSlotAcc -= sampleRate
-                padding = 1
-            }
-            let frameBytes = 1044 + padding
-            let mainDataBytes = frameBytes - 4 - 32
-            let mainBitsTotal = mainDataBytes * 8
-            let bitsPerGrCh = mainBitsTotal / 4
-
-            var mdctOut = [[[Double]]](
-                repeating: [[Double]](repeating: [Double](repeating: 0, count: 576), count: 2),
-                count: 2
-            )
-            for gr in 0..<2 {
-                for ch in 0..<2 {
-                    var sbSamples = [[Double]](repeating: [Double](repeating: 0, count: 32), count: 18)
-                    for t in 0..<18 {
-                        let sampleIdx = gr * 576 + t * 32
-                        for s in 0..<32 {
-                            let byteIdx = (sampleIdx + s) * 4 + ch * 2
-                            let rawInt = (Int(pcm1152StereoLe[byteIdx + 1]) << 8) | Int(pcm1152StereoLe[byteIdx])
-                            let raw = Double(Int16(truncatingIfNeeded: rawInt))
-                            pushAndAnalyzeSubband(ch: ch, sample: raw / 32768.0, outSb32: &sbSamples[t])
-                        }
-                    }
-                    for sb in 0..<32 {
-                        var inp = [Double](repeating: 0, count: 36)
-                        for k in 0..<18 {
-                            inp[k] = prevSubband[ch][sb][k]
-                            inp[k + 18] = sbSamples[k][sb]
-                            prevSubband[ch][sb][k] = sbSamples[k][sb]
-                        }
-                        for i in 0..<18 {
-                            let signInv: Double = ((sb & 1) != 0 && (i & 1) != 0) ? -1.0 : 1.0
-                            mdctOut[gr][ch][sb * 18 + i] = mdct36(inp, i) * signInv
-                        }
-                    }
-                }
-            }
-
-            var sideBits = BitWriter(capacityBytes: 32)
-            var mainBits = BitWriter(capacityBytes: mainDataBytes)
-
-            sideBits.writeBits(0, 9)
-            sideBits.writeBits(0, 3)
-            sideBits.writeBits(0, 8)
-
-            for gr in 0..<2 {
-                for ch in 0..<2 {
-                    let allocBits = (gr == 1 && ch == 1) ? (mainBitsTotal - bitsPerGrCh * 3) : bitsPerGrCh
-                    let q = quantizeForCount1(mdctOut[gr][ch])
-                    let globalGain = q.globalGain
-                    let sfBands = q.sfBands
-                    let qVals = q.qVals
-
-                    sideBits.writeBits(allocBits, 12)
-                    sideBits.writeBits(0, 9)
-                    sideBits.writeBits(globalGain.coerceIn(0, 255), 8)
-                    sideBits.writeBits(14, 4)
-                    sideBits.writeBits(0, 1)
-                    sideBits.writeBits(0, 5)
-                    sideBits.writeBits(0, 5)
-                    sideBits.writeBits(0, 5)
-                    sideBits.writeBits(0, 4)
-                    sideBits.writeBits(0, 3)
-                    sideBits.writeBits(0, 1)
-                    sideBits.writeBits(1, 1)
-                    sideBits.writeBits(1, 1)
-
-                    var bitsWritten = 0
-                    for sfb in 0..<21 {
-                        let bLen = sfb < 11 ? 4 : 2
-                        mainBits.writeBits(sfBands[sfb], bLen)
-                        bitsWritten += bLen
-                    }
-                    for quad in 0..<144 {
-                        if bitsWritten + 8 > allocBits { break }
-                        let idx = quad * 4
-                        var zeroOneMask = 0
-                        var signs = 0
-                        var signCount = 0
-                        for k in 0..<4 {
-                            let v = qVals[idx + k]
-                            if v != 0 {
-                                zeroOneMask |= (1 << (3 - k))
-                                signs = (signs << 1) | (v < 0 ? 1 : 0)
-                                signCount += 1
-                            }
-                        }
-                        mainBits.writeBits(zeroOneMask ^ 0x0F, 4)
-                        if signCount > 0 { mainBits.writeBits(signs, signCount) }
-                        bitsWritten += 4 + signCount
-                    }
-                    while bitsWritten < allocBits {
-                        let chunk = min(32, allocBits - bitsWritten)
-                        mainBits.writeBits(0, chunk)
-                        bitsWritten += chunk
-                    }
-                }
-            }
-
-            var frame = [UInt8](repeating: 0, count: frameBytes)
-            frame[0] = 0xFF
-            frame[1] = 0xFB
-            frame[2] = UInt8(truncatingIfNeeded: 0xE0 | (padding << 1))
-            frame[3] = 0x04
-            let sBytes = sideBits.toByteArray()
-            let mBytes = mainBits.toByteArray()
-            for i in 0..<min(32, sBytes.count) { frame[4 + i] = sBytes[i] }
-            for i in 0..<min(mainDataBytes, mBytes.count) { frame[36 + i] = mBytes[i] }
-            return frame
-        }
-
-        private func pushAndAnalyzeSubband(ch: Int, sample: Double, outSb32: inout [Double]) {
-            let pos = (ringPos[ch] - 1 + 512) & 511
-            ringPos[ch] = pos
-            ringBuf[ch][pos] = sample
-            var y = [Double](repeating: 0, count: 64)
-            for i in 0..<64 {
-                var sum = 0.0
-                for j in 0..<8 {
-                    let idx = i + j * 64
-                    let rIdx = (pos + idx) & 511
-                    sum += ringBuf[ch][rIdx] * Mpeg1Layer3Cbr320Encoder.ENWINDOW_APPROX[idx]
-                }
-                y[i] = sum
-            }
-            for k in 0..<32 {
-                var acc = 0.0
-                let row = Mpeg1Layer3Cbr320Encoder.POLYPHASE_COS[k]
-                for i in 0..<64 {
-                    acc += row[i] * y[i]
-                }
-                outSb32[k] = acc
-            }
-        }
-
-        private func mdct36(_ inp: [Double], _ k: Int) -> Double {
-            var sum = 0.0
-            let cosRow = Mpeg1Layer3Cbr320Encoder.MDCT_COS_36[k]
-            for n in 0..<36 {
-                sum += inp[n] * Mpeg1Layer3Cbr320Encoder.SINE_WIN_36[n] * cosRow[n]
-            }
-            return sum
-        }
-
-        private func quantizeForCount1(_ xr: [Double]) -> QuantizedGrCh {
-            var peak = 0.0
-            for v in xr {
-                let av = abs(v)
-                if av > peak { peak = av }
-            }
-            let targetStep = max(peak * 1.15, 1e-6)
-            let gFloat = 210.0 + 4.0 * (log(targetStep) / log(2.0))
-            let globalGainRaw = gFloat.isFinite ? Int((gFloat + 0.5).rounded(.down)) : 210
-            let globalGain = globalGainRaw.coerceIn(80, 250)
-            let baseStep = pow(2.0, Double(globalGain - 210) / 4.0)
-
-            var sfBands = [Int](repeating: 0, count: 21)
-            var qVals = [Int](repeating: 0, count: 576)
-            let starts = Mpeg1Layer3Cbr320Encoder.SFB_L_STARTS
-            for sfb in 0..<21 {
-                let start = starts[sfb]
-                let end = starts[sfb + 1]
-                var bandMax = 0.0
-                for i in start..<end {
-                    let av = abs(xr[i])
-                    if av > bandMax { bandMax = av }
-                }
-                let maxSf = sfb < 11 ? 15 : 3
-                var bestSf = 0
-                if bandMax > 0.0 && bandMax < baseStep * 0.5 {
-                    let ratio = baseStep / bandMax
-                    let lg = log(ratio) / log(2.0)
-                    bestSf = lg.isFinite ? Int(lg.rounded(.towardZero).coerceIn(0.0, Double(maxSf))) : 0
-                }
-                sfBands[sfb] = bestSf
-                let bandStep = baseStep * pow(2.0, -Double(bestSf))
-                for i in start..<end {
-                    let norm = abs(xr[i]) / bandStep
-                    let mag = norm >= 0.45 ? 1 : 0
-                    qVals[i] = xr[i] < 0.0 ? -mag : mag
-                }
-            }
-            return QuantizedGrCh(globalGain: globalGain, sfBands: sfBands, qVals: qVals)
-        }
+        try zip.finish()
+        return exportedNames
     }
 }

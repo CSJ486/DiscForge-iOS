@@ -10,6 +10,10 @@ private func isoRdIsBlank(_ s: String) -> Bool {
     return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 }
 
+private func isoRdContainsIgnoreCase(_ text: String, _ needle: String) -> Bool {
+    return text.range(of: needle, options: .caseInsensitive) != nil
+}
+
 private func isoRdIfBlank(_ s: String, _ fallback: String) -> String {
     return isoRdIsBlank(s) ? fallback : s
 }
@@ -58,6 +62,36 @@ final class IsoImageReader {
         var isoRootSize = 0
         var jolietRootLba = 0
         var jolietRootSize = 0
+        var hasCopyProtection = false
+        var copyProtectionScheme: String? = nil
+        var copyProtectionDetails: String? = nil
+
+        // O(1) System Area probe (LBA 0 and 4 only).
+        if totalSectors > 16 {
+            if let lba0 = try? source.readSector(lba: 0), let lba4 = try? source.readSector(lba: 4) {
+                let sysHeader0 = BinaryPrimitives.decodeAscii(lba0, offset: 0, length: min(512, lba0.count))
+                let sysHeader4 = BinaryPrimitives.decodeAscii(lba4, offset: 0, length: min(512, lba4.count))
+                let combinedSys = "\(sysHeader0) \(sysHeader4)"
+                if isoRdContainsIgnoreCase(combinedSys, "LICENSED BY SONY") || isoRdContainsIgnoreCase(combinedSys, "CD-XA001") {
+                    hasCopyProtection = true
+                    copyProtectionScheme = "Console Disc (PlayStation)"
+                    copyProtectionDetails = "PlayStation System Area license header detected (LICENSED BY SONY / CD-XA)"
+                    checks.append("PlayStation console license header detected in System Area")
+                } else if isoRdContainsIgnoreCase(combinedSys, "SEGA SEGASATURN")
+                            || isoRdContainsIgnoreCase(combinedSys, "SEGA DREAMCAST")
+                            || isoRdContainsIgnoreCase(combinedSys, "SEGAKATANA") {
+                    hasCopyProtection = true
+                    copyProtectionScheme = "Console Disc (SEGA)"
+                    copyProtectionDetails = "SEGA hardware ring/IP.BIN header detected in System Area"
+                    checks.append("SEGA console protection header detected in System Area")
+                } else if isoRdContainsIgnoreCase(combinedSys, "MICROSOFT*XBOX") {
+                    hasCopyProtection = true
+                    copyProtectionScheme = "Console Disc (Xbox)"
+                    copyProtectionDetails = "Xbox XDVDFS optical header detected"
+                    checks.append("Xbox console header detected in System Area")
+                }
+            }
+        }
 
         var lba = 16
         var udfVrsFound = false
@@ -78,6 +112,20 @@ final class IsoImageReader {
                     isoRootSize = BinaryPrimitives.getU32LE(buf: sec, offset: 166)
                     publisherId = BinaryPrimitives.decodeAscii(sec, offset: 318, length: 128).trimmingCharacters(in: .whitespacesAndNewlines)
                     applicationId = BinaryPrimitives.decodeAscii(sec, offset: 574, length: 128).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let copyrightId = BinaryPrimitives.decodeAscii(sec, offset: 702, length: 37).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let abstractId = BinaryPrimitives.decodeAscii(sec, offset: 739, length: 37).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let pvdMetaCombined = "\(copyrightId) \(abstractId)"
+                    let markers = ["COPY_PROTECT", "ANTI_COPY", "STARFORCE", "SECUROM", "SAFEDISC", "LASERLOCK", "TAGES"]
+                    if markers.contains(where: { isoRdContainsIgnoreCase(pvdMetaCombined, $0) }) {
+                        hasCopyProtection = true
+                        if copyProtectionScheme == nil {
+                            copyProtectionScheme = "ECMA-119 PVD Marker"
+                        }
+                        if copyProtectionDetails == nil {
+                            copyProtectionDetails = "ECMA-119 Protection Marker (\(copyrightId))"
+                        }
+                        checks.append("Copy-protection marker detected in PVD (\(copyrightId))")
+                    }
                     creationTimestamp = parseIso17Date(sec, 813)
                     checks.append("ISO 9660 Primary Volume Descriptor valid at LBA \(lba)")
                 case 0:
@@ -308,7 +356,7 @@ final class IsoImageReader {
 
             if hasJoliet && jolietRootLba > 0 {
                 var visited = Set<Int>()
-                try traverseIsoTree(source: source, dirLba: jolietRootLba, dirSize: jolietRootSize, parentPath: "",
+                try traverseIsoTree(source: source, dirLba: jolietRootLba, dirSize: jolietRootSize, totalImageSectors: totalSectors, parentPath: "",
                                     isJoliet: true, hasRockRidge: false, visitedDirLbas: &visited, out: &entries)
                 isoLevelDetected = "ISO 9660 + Joliet"
             } else if hasUdf && udfPartitionStart > 0 {
@@ -318,13 +366,13 @@ final class IsoImageReader {
                 isoLevelDetected = "ISO 9660"
                 if entries.isEmpty && isoRootLba > 0 {
                     var visited = Set<Int>()
-                    try traverseIsoTree(source: source, dirLba: isoRootLba, dirSize: isoRootSize, parentPath: "",
+                    try traverseIsoTree(source: source, dirLba: isoRootLba, dirSize: isoRootSize, totalImageSectors: totalSectors, parentPath: "",
                                         isJoliet: false, hasRockRidge: hasRockRidge, visitedDirLbas: &visited, out: &entries)
                     isoLevelDetected = detectIsoLevel(entries)
                 }
             } else if isoRootLba > 0 {
                 var visited = Set<Int>()
-                try traverseIsoTree(source: source, dirLba: isoRootLba, dirSize: isoRootSize, parentPath: "",
+                try traverseIsoTree(source: source, dirLba: isoRootLba, dirSize: isoRootSize, totalImageSectors: totalSectors, parentPath: "",
                                     isJoliet: false, hasRockRidge: hasRockRidge, visitedDirLbas: &visited, out: &entries)
                 isoLevelDetected = detectIsoLevel(entries)
             }
@@ -405,7 +453,7 @@ final class IsoImageReader {
                     summary: "Audio CD BIN detected (\(cdDaSectors) sectors, \(durationMsf)). Attach a .CUE sheet for multi-track ripping.",
                     checks: [
                         "2352-byte aligned CD-DA PCM sector stream (\(cdDaSectors) sectors)",
-                        "Ready for lossless WAV / FLAC / 320 kbps MP3 ripping"
+                        "Ready for lossless WAV / FLAC ripping"
                     ],
                     warnings: []
                 ),
@@ -458,6 +506,19 @@ final class IsoImageReader {
             summary = "Invalid or corrupted optical disc image"
         }
 
+        // Single in-memory pass over already-indexed entries to detect protection schemes.
+        if let (scheme, detail) = detectProtectionInEntries(entries) {
+            hasCopyProtection = true
+            if copyProtectionScheme == nil || copyProtectionScheme == "ECMA-119 PVD Marker" {
+                copyProtectionScheme = scheme
+                copyProtectionDetails = detail
+            } else {
+                let merged = "\(copyProtectionDetails ?? "") \u{2022} \(detail)"
+                copyProtectionDetails = merged.trimmingCharacters(in: CharacterSet(charactersIn: " \u{2022}"))
+            }
+            checks.append("Copy protection signature detected: \(scheme)")
+        }
+
         return ImageInspectionResult(
             filename: filename,
             uriString: uriString,
@@ -482,8 +543,17 @@ final class IsoImageReader {
             bootDetails: bootDetails,
             bootEntries: refinedBootEntries,
             entries: entries,
-            integrity: IntegrityCheckResult(isValid: isValid, summary: summary, checks: checks, warnings: warnings)
+            integrity: IntegrityCheckResult(isValid: isValid, summary: summary, checks: checks, warnings: warnings),
+            hasCopyProtection: hasCopyProtection,
+            copyProtectionScheme: copyProtectionScheme,
+            copyProtectionDetails: copyProtectionDetails
         )
+    }
+
+    struct AttachedBinSource {
+        var filename: String
+        var uriString: String
+        var source: RandomAccessSectorSource
     }
 
     func inspectCueSheetWithBin(
@@ -493,16 +563,74 @@ final class IsoImageReader {
         binFilename: String,
         binUriString: String
     ) async throws -> ImageInspectionResult {
-        let totalBytes = binSource?.totalRawBytes ?? 0
-        let parsed = AudioCdEngine.parseCueSheet(cueText: cueText, totalBinBytes: totalBytes, binUriString: binUriString)
-        let totalSectors = totalBytes / 2352
+        var map = [String: AttachedBinSource]()
+        var fallback: AttachedBinSource? = nil
+        if let bin = binSource, bin.totalRawBytes > 0 {
+            let attached = AttachedBinSource(filename: binFilename, uriString: binUriString, source: bin)
+            if !isoRdIsBlank(binFilename) {
+                map[binFilename.lowercased()] = attached
+            }
+            map["file_idx:0"] = attached
+            fallback = attached
+        }
+        return try await inspectCueSheetWithBins(
+            cueFilename: cueFilename,
+            cueText: cueText,
+            attachedSourcesByKey: map,
+            primaryBinHint: binFilename,
+            fallbackSingleBin: fallback
+        )
+    }
+
+    func inspectCueSheetWithBins(
+        cueFilename: String,
+        cueText: String,
+        attachedSourcesByKey: [String: AttachedBinSource],
+        primaryBinHint: String = "",
+        fallbackSingleBin: AttachedBinSource? = nil
+    ) async throws -> ImageInspectionResult {
+        var binsByKey = [String: (Int, String)]()
+        for (k, v) in attachedSourcesByKey {
+            binsByKey[k.lowercased()] = (v.source.totalRawBytes, v.uriString)
+        }
+        let parsed = AudioCdEngine.parseCueSheetMultiBin(
+            cueText: cueText,
+            attachedBinsByKey: binsByKey,
+            fallbackSingleBytes: fallbackSingleBin?.source.totalRawBytes ?? 0,
+            fallbackSingleUri: fallbackSingleBin?.uriString ?? ""
+        )
+
+        let uniqueAttachedTracks = parsed.allFileTracks.filter { $0.isAttached }
+        var seenFileKeys = Set<String>()
+        var uniqueAttachedBytes = 0
+        for t in uniqueAttachedTracks {
+            if seenFileKeys.insert("\(t.fileIndex):\(t.binUriString)").inserted {
+                uniqueAttachedBytes += t.fileByteSize
+            }
+        }
+        let fallbackBytes = uniqueAttachedBytes > 0 ? uniqueAttachedBytes : (fallbackSingleBin?.source.totalRawBytes ?? 0)
+        let totalSectors = fallbackBytes / 2352
         let durationMsf = AudioCdEngine.formatCdMsf(sectorOffset: totalSectors)
-        let hasBin = binSource != nil && totalBytes > 0
+
+        // Locate the attached BIN for the first data track (e.g. Track 01).
+        let firstDataCueTrack = parsed.allFileTracks.first(where: { !$0.isAudio && $0.isAttached })
+        var dataBinEntry: AttachedBinSource? = nil
+        if let first = firstDataCueTrack {
+            dataBinEntry = attachedSourcesByKey["file_idx:\(first.fileIndex)"]
+                ?? attachedSourcesByKey[first.binFilename.lowercased()]
+                ?? fallbackSingleBin
+        } else if parsed.dataTrackCount > 0 {
+            dataBinEntry = fallbackSingleBin ?? attachedSourcesByKey.keys.sorted().compactMap { attachedSourcesByKey[$0] }.first
+        }
 
         var dataInspection: ImageInspectionResult? = nil
-        if hasBin && parsed.dataTrackCount > 0, let bin = binSource {
+        if let entry = dataBinEntry, entry.source.totalRawBytes > 0, parsed.dataTrackCount > 0 {
             do {
-                dataInspection = try await inspectImage(source: bin, filename: cueFilename, uriString: binUriString)
+                dataInspection = try await inspectImage(
+                    source: entry.source,
+                    filename: isoRdIfBlank(cueFilename, entry.filename),
+                    uriString: entry.uriString
+                )
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -513,35 +641,49 @@ final class IsoImageReader {
         if parsed.tracks.isEmpty, let di = dataInspection, (di.iso9660Level != nil || di.udfRevision != nil) {
             var copy = di
             copy.filename = isoRdIfBlank(cueFilename, di.filename)
-            copy.imageFormat = "Data CD (.BIN + .CUE • \(parsed.firstDataTrackMode ?? "2352 B/sector"))"
+            copy.imageFormat = "Data CD (.BIN + .CUE \u{2022} \(parsed.firstDataTrackMode ?? "2352 B/sector"))"
             copy.cueSheetSource = cueText
+            copy.cueFileTracks = parsed.allFileTracks
             return copy
         }
 
         let isMixedMode = parsed.dataTrackCount > 0 && !parsed.tracks.isEmpty
-        let targetBinHint = parsed.binFilename ?? isoRdIfBlank(binFilename, cueFilename.substringBeforeLast(".") + ".bin")
+        let targetBinHint = parsed.binFilename ?? isoRdIfBlank(primaryBinHint, cueFilename.substringBeforeLast(".") + ".bin")
+        let totalTrackFiles = parsed.allFileTracks.count
+        let attachedTrackFiles = parsed.allFileTracks.filter { $0.isAttached }.count
+        let missingTrackFiles = parsed.allFileTracks.filter { !$0.isAttached }
+        let hasAnyAttachedAudio = parsed.tracks.contains(where: { !$0.binUriString.isEmpty && $0.sectorCount > 0 })
+        let hasDataAttached = (dataBinEntry?.source.totalRawBytes ?? 0) > 0
+        let hasAnyAttached = !uniqueAttachedTracks.isEmpty || hasDataAttached
+        let primaryDataUri = dataBinEntry?.uriString
+            ?? uniqueAttachedTracks.first?.binUriString
+            ?? fallbackSingleBin?.uriString
+            ?? ""
 
         var checks = [String]()
         if isMixedMode {
-            checks.append("CUE sheet parsed (\(parsed.dataTrackCount) data track + \(parsed.tracks.count) audio track(s))")
+            checks.append("Mixed-Mode CUE parsed (\(parsed.dataTrackCount) data + \(parsed.tracks.count) audio track(s))")
         } else {
             checks.append("CUE sheet parsed (\(parsed.tracks.count) audio track(s))")
         }
         if parsed.fileCount > 1 {
-            checks.append("Multi-file CUE references \(parsed.fileCount) BIN files (primary: \(targetBinHint))")
-        }
-        if hasBin {
-            checks.append("Paired BIN stream attached: \(binFilename) (\(totalSectors) sectors, \(durationMsf))")
+            checks.append("Multi-file CUE: \(attachedTrackFiles)/\(totalTrackFiles) track BIN(s) linked across \(parsed.fileCount) files")
+        } else if hasAnyAttached {
+            checks.append("Paired BIN stream attached: \(dataBinEntry?.filename ?? targetBinHint) (\(totalSectors) sectors, \(durationMsf))")
         }
         if let di = dataInspection, di.fileCount > 0 {
-            checks.append("Data track filesystem indexed (\(di.fileCount) file(s), \(di.directoryCount) folder(s))")
+            checks.append("Data track ISO/UDF indexed (\(di.fileCount) file(s), \(di.directoryCount) folder(s))")
         }
         var warnings = [String]()
-        if !hasBin {
-            warnings.append("Paired .BIN image ('\(targetBinHint)') is not attached yet. Tap 'Locate .BIN' to enable WAV / FLAC / 320k MP3 track ripping.")
+        if !hasAnyAttached {
+            warnings.append("Paired .BIN image ('\(targetBinHint)') is not attached yet. Tap 'Locate BIN' or 'Select BIN' below to inspect files or rip tracks.")
+        } else if !missingTrackFiles.isEmpty {
+            let previewNames = missingTrackFiles.prefix(3).map { String(format: "T%02d", $0.trackNumber) + " (\($0.binFilename))" }.joined(separator: ", ")
+            let extra = missingTrackFiles.count > 3 ? " +\(missingTrackFiles.count - 3) more" : ""
+            warnings.append("\(missingTrackFiles.count) track BIN file(s) not attached yet: \(previewNames)\(extra). Use Locate/Select BIN or Select Multiple .BINs.")
         }
 
-        let displayFilename = isoRdIfBlank(cueFilename, isoRdIfBlank(binFilename, "disc_sheet.cue"))
+        let displayFilename = isoRdIfBlank(cueFilename, isoRdIfBlank(primaryBinHint, "disc_sheet.cue"))
         var resolvedTitle = parsed.discTitle
         if isoRdIsBlank(resolvedTitle) {
             if let label = dataInspection?.volumeLabel, !isoRdIsBlank(label), label != "UNTITLED" {
@@ -552,12 +694,16 @@ final class IsoImageReader {
         }
         let modeText = parsed.firstDataTrackMode
         let formatLabel: String
-        if isMixedMode {
-            formatLabel = "Mixed-Mode CD (.BIN + .CUE • \(modeText ?? "DATA") + AUDIO)"
+        if isMixedMode && parsed.fileCount > 1 {
+            formatLabel = "Multi-BIN Mixed-Mode CD (\(modeText ?? "DATA") + \(parsed.tracks.count) AUDIO)"
+        } else if isMixedMode {
+            formatLabel = "Mixed-Mode CD (.BIN + .CUE \u{2022} \(modeText ?? "DATA") + AUDIO)"
         } else if parsed.tracks.isEmpty && parsed.dataTrackCount > 0 {
-            formatLabel = "Data CD (.BIN + .CUE • \(modeText ?? "MODE1/2352"))"
+            formatLabel = "Data CD (.BIN + .CUE \u{2022} \(modeText ?? "MODE1/2352"))"
+        } else if parsed.fileCount > 1 {
+            formatLabel = "Multi-BIN Audio CD (.BIN + .CUE \u{2022} \(parsed.tracks.count) tracks)"
         } else {
-            formatLabel = "Audio CD (.BIN + .CUE • 2352 B/sector)"
+            formatLabel = "Audio CD (.BIN + .CUE \u{2022} 2352 B/sector)"
         }
         let fsLabel: String
         if isMixedMode, let di = dataInspection, di.iso9660Level != nil {
@@ -570,21 +716,48 @@ final class IsoImageReader {
             fsLabel = "Red Book Audio CD (PCM 16-bit 44.1 kHz)"
         }
 
+        let hasCueRemarkProt = isoRdContainsIgnoreCase(cueText, "REM COPY_PROTECTION ON")
+        let hasScmsFlag = parsed.tracks.contains(where: { $0.flags.contains(.scms) })
+        let resolvedProtectionScheme: String?
+        let resolvedProtectionDetails: String?
+        if let ds = dataInspection?.copyProtectionScheme {
+            resolvedProtectionScheme = ds
+        } else if hasCueRemarkProt && hasScmsFlag {
+            resolvedProtectionScheme = "CUE Copy Protection + SCMS"
+        } else if hasCueRemarkProt {
+            resolvedProtectionScheme = "CUE Protection Remark"
+        } else if hasScmsFlag {
+            resolvedProtectionScheme = "SCMS (Serial Copy Management)"
+        } else {
+            resolvedProtectionScheme = nil
+        }
+        if let dd = dataInspection?.copyProtectionDetails {
+            resolvedProtectionDetails = dd
+        } else if hasCueRemarkProt && hasScmsFlag {
+            resolvedProtectionDetails = "CUE remark REM COPY_PROTECTION ON & Red Book SCMS subcode flag"
+        } else if hasCueRemarkProt {
+            resolvedProtectionDetails = "CUE Sheet Copy Protection Flag (REM COPY_PROTECTION ON)"
+        } else if hasScmsFlag {
+            resolvedProtectionDetails = "CD-DA Q-Channel SCMS anti-copying flag present in CUE sheet"
+        } else {
+            resolvedProtectionDetails = nil
+        }
+
         let dataFileCount = dataInspection?.fileCount ?? 0
         let integritySummary: String
-        if hasBin {
-            if isMixedMode {
-                integritySummary = "Mixed-Mode CD ready (\(parsed.dataTrackCount) data + \(parsed.tracks.count) audio tracks, \(durationMsf))"
-            } else {
-                integritySummary = "Audio CD ready (\(parsed.tracks.count) track(s), \(durationMsf))"
-            }
+        if !hasAnyAttached {
+            integritySummary = "CUE parsed (\(parsed.tracks.count) audio, \(parsed.dataTrackCount) data track(s)) \u{2014} Locate BIN to inspect/rip"
+        } else if !missingTrackFiles.isEmpty {
+            integritySummary = "Partially linked (\(attachedTrackFiles)/\(totalTrackFiles) BINs attached) \u{2014} Locate remaining track BINs"
+        } else if isMixedMode {
+            integritySummary = "Mixed-Mode CD ready (\(parsed.dataTrackCount) data + \(parsed.tracks.count) audio tracks, \(durationMsf))"
         } else {
-            integritySummary = "CUE parsed (\(parsed.tracks.count) audio, \(parsed.dataTrackCount) data track(s)) — Locate .BIN to rip"
+            integritySummary = "Audio CD ready (\(parsed.tracks.count) track(s), \(durationMsf))"
         }
 
         return ImageInspectionResult(
             filename: displayFilename,
-            uriString: binUriString,
+            uriString: primaryDataUri,
             imageFormat: formatLabel,
             filesystemSummary: fsLabel,
             iso9660Level: dataInspection?.iso9660Level,
@@ -594,27 +767,33 @@ final class IsoImageReader {
             volumeLabel: resolvedTitle,
             systemId: isMixedMode ? "MIXED-MODE CD" : "CD-DA",
             publisherId: parsed.discPerformer,
-            applicationId: hasBin ? "\(binFilename) (CUE: \(cueFilename))" : targetBinHint,
-            totalImageBytes: totalBytes,
+            applicationId: hasAnyAttached ? "\(attachedTrackFiles)/\(totalTrackFiles) BIN(s) linked (CUE: \(cueFilename))" : targetBinHint,
+            totalImageBytes: fallbackBytes,
             sectorCount: totalSectors,
             sectorSize: 2352,
             fileCount: dataFileCount > 0 ? dataFileCount : parsed.tracks.count,
             directoryCount: dataInspection?.directoryCount ?? 0,
             creationTimestamp: dataInspection?.creationTimestamp ?? "Unspecified",
-            discCapacityProfile: hasBin ? "CD-DA / BIN (\(durationMsf))" : "CUE Sheet (\(parsed.tracks.count) audio, \(parsed.dataTrackCount) data)",
+            discCapacityProfile: hasAnyAttached
+                ? "CD-DA / BIN (\(attachedTrackFiles)/\(totalTrackFiles) tracks \u{2022} \(durationMsf))"
+                : "CUE Sheet (\(parsed.tracks.count) audio, \(parsed.dataTrackCount) data)",
             isBootable: dataInspection?.isBootable ?? false,
             bootDetails: dataInspection?.bootDetails,
             bootEntries: dataInspection?.bootEntries ?? [],
             entries: dataInspection?.entries ?? [],
             integrity: IntegrityCheckResult(
-                isValid: hasBin && (!parsed.tracks.isEmpty || parsed.dataTrackCount > 0),
+                isValid: hasAnyAttached && (hasAnyAttachedAudio || hasDataAttached),
                 summary: integritySummary,
                 checks: checks,
                 warnings: warnings
             ),
             isAudioCd: !parsed.tracks.isEmpty,
             audioTracks: parsed.tracks,
-            cueSheetSource: cueText
+            cueSheetSource: cueText,
+            hasCopyProtection: (dataInspection?.hasCopyProtection == true) || hasCueRemarkProt || hasScmsFlag,
+            copyProtectionScheme: resolvedProtectionScheme,
+            copyProtectionDetails: resolvedProtectionDetails,
+            cueFileTracks: parsed.allFileTracks
         )
     }
 
@@ -708,42 +887,159 @@ final class IsoImageReader {
         try output.flush()
     }
 
+    func resolveSelectedEntries(allEntries: [InspectedDiscEntry], selectedPaths: Set<String>) -> [InspectedDiscEntry] {
+        if selectedPaths.isEmpty { return [] }
+        let normalizedSelected = selectedPaths
+            .map { "/" + $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+            .filter { $0 != "/" }
+        if normalizedSelected.isEmpty { return [] }
+        let selectedDirs = Set(normalizedSelected)
+        return allEntries.filter { entry in
+            let norm = "/" + entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if selectedDirs.contains(norm) { return true }
+            return selectedDirs.contains(where: { norm.hasPrefix($0 + "/") })
+        }
+    }
+
+    /// Extracts `entries` into a STORED ZIP written to `output`. Returns the number of files written.
+    func extractEntriesToZipStream(
+        source: RandomAccessSectorSource,
+        entries: [InspectedDiscEntry],
+        output: OutputByteStream,
+        onProgress: ((_ itemIndex: Int, _ totalItems: Int, _ currentName: String, _ doneBytes: Int, _ totalBytes: Int) -> Void)? = nil
+    ) async throws -> Int {
+        let dirs = entries.filter { $0.isDirectory }
+        let files = entries.filter { !$0.isDirectory }
+        var totalBytes = 0
+        for f in files { totalBytes += f.sizeBytes.coerceAtLeast(0) }
+        var completedBytes = 0
+        var lastEmitBytes = -1
+
+        let zip = ZipStoreWriter(output: output)
+        var createdDirPaths = Set<String>()
+        for dir in dirs {
+            try Task.checkCancellation()
+            let dirZipPath = dir.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/"
+            if dirZipPath != "/" && createdDirPaths.insert(dirZipPath).inserted {
+                try zip.addEntry(name: dirZipPath, data: [])
+            }
+        }
+
+        var createdFilePaths = Set<String>()
+        for (idx, file) in files.enumerated() {
+            try Task.checkCancellation()
+            let fileZipPath = file.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !fileZipPath.isEmpty && createdFilePaths.insert(fileZipPath).inserted {
+                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("extract-\(UUID().uuidString).tmp")
+                defer { try? FileManager.default.removeItem(at: tmp) }
+                let fileOut = try FileOutputByteStream(url: tmp)
+                let counting = IsoCrcOutputStream(inner: fileOut)
+                let base = completedBytes
+                do {
+                    try await extractEntryToStream(source: source, entry: file, output: counting) { doneInFile, _ in
+                        let overallDone = base + doneInFile
+                        if overallDone - lastEmitBytes >= 32_768 || doneInFile == file.sizeBytes {
+                            lastEmitBytes = overallDone
+                            onProgress?(idx, files.count, file.name, overallDone, totalBytes)
+                        }
+                    }
+                    try counting.close()
+                } catch {
+                    try? counting.close()
+                    throw error
+                }
+                try zip.addEntry(name: fileZipPath, fileURL: tmp, size: counting.byteCount, crc: counting.crc.value)
+            }
+            completedBytes += file.sizeBytes.coerceAtLeast(0)
+            onProgress?(idx + 1, files.count, file.name, completedBytes, totalBytes)
+        }
+        try zip.finish()
+        return files.count
+    }
+
+    private static let safeDiscFiles: Set<String> = ["CLCD16.DLL", "CLCD32.DLL", "CLOKSPL.EXE", "SECDRV.SYS", "DRVMGT.DLL", "00000001.TMP"]
+    private static let secuRomFiles: Set<String> = ["CMS16.DLL", "CMS32_95.DLL", "CMS32_NT.DLL", "CMS_95.DLL", "CMS_NT.DLL"]
+    private static let starForceFiles: Set<String> = ["PROTECT.EXE", "PROTECT.DLL", "SFDRV01.SYS", "SFSYNC02.SYS"]
+    private static let laserLockFiles: Set<String> = ["LASERLOK.IN"]
+    private static let aacsFiles: Set<String> = ["MKB_RO.INF", "UNIT_KEY_RO.INF", "AACS_AUTH.BIN"]
+
+    private func detectProtectionInEntries(_ entries: [InspectedDiscEntry]) -> (String, String)? {
+        var hasSystemCnf = false
+        var hasPsxBinary = false
+        let psxPrefixes = ["SLUS_", "SCUS_", "SLES_", "SCES_", "SLPS_", "SCPS_"]
+        for entry in entries {
+            let upperName = entry.name.uppercased()
+            let upperPath = entry.path.uppercased()
+            if IsoImageReader.safeDiscFiles.contains(upperName) {
+                return ("SafeDisc", "SafeDisc DRM loader (\(upperName)) found on disc")
+            } else if IsoImageReader.secuRomFiles.contains(upperName) {
+                return ("SecuROM", "SecuROM protection module (\(upperName)) found on disc")
+            } else if IsoImageReader.starForceFiles.contains(upperName) {
+                return ("StarForce", "StarForce driver/module (\(upperName)) found on disc")
+            } else if IsoImageReader.laserLockFiles.contains(upperName) || upperPath == "/LASERLOK" || upperPath.hasPrefix("/LASERLOK/") {
+                return ("LaserLock", "LaserLock protection marker (\(entry.path)) found on disc")
+            } else if IsoImageReader.aacsFiles.contains(upperName) || upperPath == "/AACS" || upperPath.hasPrefix("/AACS/") {
+                return ("AACS / BD+", "Blu-ray AACS encryption metadata (\(entry.path)) found on disc")
+            } else if upperName == "SYSTEM.CNF" {
+                hasSystemCnf = true
+            } else if upperName == "PSX.EXE" || psxPrefixes.contains(where: { upperName.hasPrefix($0) }) {
+                hasPsxBinary = true
+            }
+        }
+        if hasSystemCnf && hasPsxBinary {
+            return ("Console Disc (PlayStation)", "PlayStation boot & binary signatures (SYSTEM.CNF + executable) detected")
+        }
+        return nil
+    }
+
     private func traverseIsoTree(
         source: RandomAccessSectorSource,
         dirLba: Int,
         dirSize: Int,
+        totalImageSectors: Int,
         parentPath: String,
         isJoliet: Bool,
         hasRockRidge: Bool,
         visitedDirLbas: inout Set<Int>,
         out: inout [InspectedDiscEntry]
     ) throws {
+        // Bounds + recursion trap guard so obfuscated/protected discs never freeze or throw EOF.
+        if dirLba < 0 || dirLba >= totalImageSectors { return }
+        if visitedDirLbas.count >= 20_000 { return }
         if !visitedDirLbas.insert(dirLba).inserted { return }
-        let totalSectors = ((dirSize + SECTOR_SIZE - 1) / SECTOR_SIZE).coerceIn(1, 4096)
+        let requestedSectors = ((dirSize + SECTOR_SIZE - 1) / SECTOR_SIZE).coerceIn(1, 4096)
+        let totalSectors = min(requestedSectors, totalImageSectors - dirLba).coerceAtLeast(1)
         var raw = [UInt8](repeating: 0, count: totalSectors * SECTOR_SIZE)
+        var loadedSectors = 0
         for s in 0..<totalSectors {
-            let sec = try source.readSector(lba: dirLba + s)
+            let absLba = dirLba + s
+            if absLba >= totalImageSectors { break }
+            try Task.checkCancellation()
+            guard let sec = try? source.readSector(lba: absLba) else { break }
             raw.copyBytes(from: sec, sourceOffset: 0, destOffset: s * SECTOR_SIZE, length: SECTOR_SIZE)
+            loadedSectors += 1
         }
+        if loadedSectors == 0 { return }
+        let limitBytes = loadedSectors * SECTOR_SIZE
 
         var pendingChildren = [InspectedDiscEntry]()
         var pos = 0
-        while pos < raw.count {
+        while pos < limitBytes {
             try Task.checkCancellation()
             let recLen = Int(raw[pos])
             if recLen == 0 {
                 pos = ((pos / SECTOR_SIZE) + 1) * SECTOR_SIZE
                 continue
             }
-            if pos + recLen > raw.count { break }
-            if pos + 34 > raw.count { break }
+            if pos + recLen > limitBytes || recLen < 33 { break }
+            if pos + 34 > limitBytes { break }
 
             let extentLba = BinaryPrimitives.getU32LE(buf: raw, offset: pos + 2)
             let dataLen = BinaryPrimitives.getU32LE(buf: raw, offset: pos + 10)
             let flags = Int(raw[pos + 25])
             let isDir = (flags & 0x02) != 0
             let idLen = Int(raw[pos + 32])
-            if pos + 33 + idLen > raw.count { break }
+            if pos + 33 + idLen > limitBytes { break }
 
             let isSpecialDot = idLen == 1 && (raw[pos + 33] == 0x00 || raw[pos + 33] == 0x01)
             if !isSpecialDot && idLen > 0 {
@@ -789,7 +1085,7 @@ final class IsoImageReader {
             out.append(entry)
             if entry.isDirectory {
                 try traverseIsoTree(source: source, dirLba: entry.extentLba, dirSize: entry.sizeBytes,
-                                    parentPath: entry.path, isJoliet: isJoliet, hasRockRidge: hasRockRidge,
+                                    totalImageSectors: totalImageSectors, parentPath: entry.path, isJoliet: isJoliet, hasRockRidge: hasRockRidge,
                                     visitedDirLbas: &visitedDirLbas, out: &out)
             }
         }
@@ -1205,4 +1501,28 @@ final class IsoImageReader {
             byteCount: total
         )
     }
+}
+
+/// Output stream that forwards to another stream while tracking byte count and CRC-32.
+final class IsoCrcOutputStream: OutputByteStream {
+    private let inner: OutputByteStream
+    private(set) var crc = Crc32()
+    private(set) var byteCount = 0
+
+    init(inner: OutputByteStream) { self.inner = inner }
+
+    func write(_ bytes: [UInt8]) throws {
+        crc.update(bytes)
+        byteCount += bytes.count
+        try inner.write(bytes)
+    }
+
+    func write(_ bytes: [UInt8], offset: Int, length: Int) throws {
+        crc.update(bytes, offset: offset, length: length)
+        byteCount += length
+        try inner.write(bytes, offset: offset, length: length)
+    }
+
+    func flush() throws { try inner.flush() }
+    func close() throws { try inner.close() }
 }

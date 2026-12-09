@@ -35,10 +35,17 @@ enum DiscFormatRules {
             )
         case .audioCd:
             return DiscSupportedFormatSpec(
-                title: "Audio CD (.BIN/.CUE) 16-bit PCM Tracks",
+                title: "Enhanced Audio CD (.BIN/.CUE) 16-bit PCM + CD-TEXT",
                 primaryExtensions: AUDIO_CD_DIRECT_WAV_EXTENSIONS,
                 autoConvertedExtensions: AUDIO_CD_CONVERTIBLE_EXTENSIONS,
-                summary: "Native 16-bit WAV (.wav). Auto-converts .mp3, .aiff/.aif, .m4a, .wma, .aac, .flac, .ogg, .opus into 16-bit 44.1 kHz stereo WAV/CD-DA frames."
+                summary: "Native 16-bit WAV (.wav). Auto-converts .mp3, .aiff/.aif, .m4a, .wma, .aac, .flac, .ogg, .opus into 16-bit 44.1 kHz stereo WAV/CD-DA frames with CD-TEXT & optional CD-Extra data."
+            )
+        case .audioDataCd:
+            return DiscSupportedFormatSpec(
+                title: "Mixed-Mode Audio / Data CD (.BIN/.CUE)",
+                primaryExtensions: AUDIO_CD_DIRECT_WAV_EXTENSIONS,
+                autoConvertedExtensions: AUDIO_CD_CONVERTIBLE_EXTENSIONS,
+                summary: "Track 01 builds ISO 9660/Joliet DATA/ files & folders; Tracks 02..N convert AUDIO_TRACKS/ (.wav, .mp3, .flac, .m4a, .ogg, .aiff, .wma) to CD-DA audio."
             )
         default:
             return nil
@@ -109,6 +116,7 @@ private final class AudioRawTrackBuilder {
     let mode: String
     let isAudio: Bool
     let fileIndex: Int
+    let binFilename: String
     var title = ""
     var performer = ""
     var isrc = ""
@@ -116,11 +124,12 @@ private final class AudioRawTrackBuilder {
     var index01Sector: Int? = nil
     var index00Sector: Int? = nil
 
-    init(number: Int, mode: String, isAudio: Bool, fileIndex: Int) {
+    init(number: Int, mode: String, isAudio: Bool, fileIndex: Int, binFilename: String) {
         self.number = number
         self.mode = mode
         self.isAudio = isAudio
         self.fileIndex = fileIndex
+        self.binFilename = binFilename
     }
 }
 
@@ -135,6 +144,9 @@ enum AudioCdEngine {
     static func collectOrderedAudioTracks(root: DiscFolder) -> [DiscFile] {
         var tracks = [DiscFile]()
         func walk(_ folder: DiscFolder) {
+            if folder.name.equalsIgnoreCase("EXTRAS_DATA") || folder.name.equalsIgnoreCase("DATA") {
+                return
+            }
             for entry in folder.children {
                 switch entry {
                 case .file(let file):
@@ -148,6 +160,64 @@ enum AudioCdEngine {
         }
         walk(root)
         return tracks
+    }
+
+    /// Splits a mixed-mode project into the DATA tree (everything except AUDIO_TRACKS/) and the ordered audio files.
+    static func collectMixedDataAndAudio(root: DiscFolder) -> (dataRoot: DiscFolder, audioTracks: [DiscFile]) {
+        var audioTracks = [DiscFile]()
+        func walkAudioFolder(_ folder: DiscFolder) {
+            for entry in folder.children {
+                switch entry {
+                case .file(let file): audioTracks.append(file)
+                case .folder(let sub): walkAudioFolder(sub)
+                }
+            }
+        }
+
+        var dataChildren = [DiscEntry]()
+        for entry in root.children {
+            if case .folder(let sub) = entry, sub.name.equalsIgnoreCase("AUDIO_TRACKS") {
+                walkAudioFolder(sub)
+            } else {
+                dataChildren.append(entry)
+            }
+        }
+        var dataRoot = root
+        dataRoot.children = dataChildren
+        return (dataRoot, audioTracks)
+    }
+
+    static func collectEnhancedExtraDataRoot(root: DiscFolder) -> DiscFolder? {
+        func isExtrasName(_ name: String) -> Bool {
+            return name.equalsIgnoreCase("EXTRAS_DATA") || name.equalsIgnoreCase("DATA")
+        }
+        var extrasFolder: DiscFolder? = nil
+        for entry in root.children {
+            if case .folder(let sub) = entry, isExtrasName(sub.name) {
+                extrasFolder = sub
+                break
+            }
+        }
+        var combined = [DiscEntry]()
+        if let extras = extrasFolder {
+            combined.append(contentsOf: extras.children)
+        }
+        for entry in root.children {
+            switch entry {
+            case .folder(let sub):
+                if isExtrasName(sub.name) && sub.id != extrasFolder?.id {
+                    combined.append(entry)
+                }
+            case .file(let file):
+                if !DiscFormatRules.isAudioTrackExtension(ext: file.fileExtension) {
+                    combined.append(entry)
+                }
+            }
+        }
+        if combined.isEmpty { return nil }
+        var result = root
+        result.children = combined
+        return result
     }
 
     static func estimateAudioCdTrackSectors(file: DiscFile) -> Int {
@@ -175,6 +245,56 @@ enum AudioCdEngine {
         let minutes = totalSeconds / 60
         let seconds = totalSeconds % 60
         return String(format: "%02ld:%02ld:%02ld", minutes, seconds, frames)
+    }
+
+    static func computeCddbDiscId(trackSectorCounts: [Int]) -> String {
+        if trackSectorCounts.isEmpty { return "" }
+        func sumDigits(_ n: Int) -> Int {
+            var v = max(n, 0)
+            var s = 0
+            while v > 0 {
+                s += v % 10
+                v /= 10
+            }
+            return s
+        }
+        var offsetSectors = 150 // Standard 2-second lead-in
+        var checksum = 0
+        for sectors in trackSectorCounts {
+            checksum += sumDigits(offsetSectors / 75)
+            offsetSectors += max(sectors, 1)
+        }
+        let totalSeconds = max((offsetSectors - 150) / 75, 1)
+        let id = (((checksum % 0xFF) & 0xFF) << 24)
+            | ((totalSeconds & 0xFFFF) << 8)
+            | (trackSectorCounts.count & 0xFF)
+        return String(format: "%08lX", id & 0xFFFF_FFFF)
+    }
+
+    /// Returns (title, artist) guessed from names like "01 - Artist - Title.wav".
+    static func parseTrackMetadataFromFilename(filename: String) -> (title: String, artist: String) {
+        let noExt = filename.substringBeforeLast(".", missingDelimiterValue: filename)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if noExt.isEmpty { return (filename, "") }
+        func regexReplace(_ text: String, _ pattern: String, _ template: String) -> String {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
+            let range = NSRange(location: 0, length: (text as NSString).length)
+            return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+        }
+        var cleaned = noExt.replacingOccurrences(of: "_", with: " ")
+        cleaned = regexReplace(cleaned, "\\s+", " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        cleaned = regexReplace(cleaned, "^(?:track\\s*)?\\d{1,2}\\s*[-.)_:]\\s*", "")
+        cleaned = regexReplace(cleaned, "^track\\s*\\d{1,2}\\s+", "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty { cleaned = noExt }
+        if let dashRange = cleaned.range(of: " - "), dashRange.lowerBound > cleaned.startIndex,
+           dashRange.upperBound < cleaned.endIndex {
+            let artist = String(cleaned[cleaned.startIndex..<dashRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = String(cleaned[dashRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { return (title, artist) }
+            return (cleaned, "")
+        }
+        return (cleaned, "")
     }
 
     static func buildAudioCdCueSheet(
@@ -219,6 +339,18 @@ enum AudioCdEngine {
         appendLine("PERFORMER \"\(cleanPerformer)\"")
         if !audioIsBlank(discMeta.songwriter) {
             appendLine("SONGWRITER \"\(quoteSafe(discMeta.songwriter))\"")
+        }
+        if !audioIsBlank(discMeta.composer) {
+            appendLine("REM COMPOSER \"\(quoteSafe(discMeta.composer))\"")
+        }
+        if !audioIsBlank(discMeta.arranger) {
+            appendLine("REM ARRANGER \"\(quoteSafe(discMeta.arranger))\"")
+        }
+        if !audioIsBlank(discMeta.message) {
+            appendLine("REM MESSAGE \"\(quoteSafe(discMeta.message))\"")
+        }
+        if discMeta.isEnhancedCdExtra {
+            appendLine("REM ENHANCED_CD_EXTRA ON")
         }
         appendLine("FILE \"\(binFilename)\" BINARY")
 
@@ -290,6 +422,108 @@ enum AudioCdEngine {
         return sb
     }
 
+    static func buildMixedAudioDataCueSheet(
+        binFilename: String,
+        volumeLabel: String,
+        dataTrackMode: String,
+        dataTrackSectors: Int,
+        dataPregapGapSectors: Int,
+        audioTrackTitles: [String],
+        audioTrackSectorCounts: [Int],
+        discMeta: AudioCdDiscMetadata = AudioCdDiscMetadata(),
+        audioTrackMetaList: [AudioTrackMetadata] = [],
+        copyProtectionEnabled: Bool = false
+    ) -> String {
+        var sb = ""
+        func appendLine(_ line: String) {
+            sb += line
+            sb += "\n"
+        }
+        func quoteSafe(_ text: String) -> String {
+            return text.replacingOccurrences(of: "\"", with: "'")
+        }
+        let cleanTitle = audioIfBlank(quoteSafe(audioIfBlank(discMeta.albumTitle, volumeLabel)), "Mixed Audio/Data CD")
+        let cleanPerformer = audioIfBlank(quoteSafe(discMeta.albumPerformer), "Various Artists")
+        if copyProtectionEnabled {
+            appendLine("REM COPY_PROTECTION ON")
+        }
+        let catalogDigits = String(discMeta.catalogMcn.filter { audioIsAsciiDigit($0) })
+        if catalogDigits.count == 13 {
+            appendLine("CATALOG \(catalogDigits)")
+        }
+        appendLine("REM MIXED_MODE ON")
+        if !audioIsBlank(discMeta.genre) {
+            appendLine("REM GENRE \"\(quoteSafe(discMeta.genre))\"")
+        }
+        if !audioIsBlank(discMeta.date) {
+            appendLine("REM DATE \(discMeta.date.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        appendLine("REM COMMENT \"\(quoteSafe(discMeta.comment))\"")
+        appendLine("TITLE \"\(cleanTitle)\"")
+        appendLine("PERFORMER \"\(cleanPerformer)\"")
+        if !audioIsBlank(discMeta.songwriter) {
+            appendLine("SONGWRITER \"\(quoteSafe(discMeta.songwriter))\"")
+        }
+        appendLine("FILE \"\(binFilename)\" BINARY")
+        appendLine("  TRACK 01 \(dataTrackMode)")
+        appendLine("    TITLE \"\(cleanTitle) (Data)\"")
+        appendLine("    INDEX 01 00:00:00")
+
+        var cursorSector = max(dataTrackSectors, 1)
+        for (idx, rawName) in audioTrackTitles.enumerated() {
+            let trackNum = idx + 2
+            let meta: AudioTrackMetadata? = idx < audioTrackMetaList.count ? audioTrackMetaList[idx] : nil
+            let fallbackTitle = audioIfBlank(
+                quoteSafe(rawName.substringBeforeLast(".", missingDelimiterValue: rawName)),
+                String(format: "Track %02ld", trackNum)
+            )
+            var cleanTrackTitle = fallbackTitle
+            if let metaTitle = meta?.title, !audioIsBlank(metaTitle) {
+                cleanTrackTitle = metaTitle
+            }
+            cleanTrackTitle = quoteSafe(cleanTrackTitle)
+            var trackPerformer: String? = nil
+            if let value = meta?.performer, !audioIsBlank(value) { trackPerformer = quoteSafe(value) }
+            var trackSongwriter: String? = nil
+            if let value = meta?.songwriter, !audioIsBlank(value) { trackSongwriter = quoteSafe(value) }
+            var isrc = ""
+            if let rawIsrc = meta?.isrc {
+                let upper = rawIsrc.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                isrc = String(upper.unicodeScalars.filter { scalar in
+                    (scalar.value >= 0x41 && scalar.value <= 0x5A) || (scalar.value >= 0x30 && scalar.value <= 0x39)
+                }.map { Character($0) })
+            }
+            let flagSet = meta?.flags ?? []
+            let sectors = (idx < audioTrackSectorCounts.count ? audioTrackSectorCounts[idx] : 150).coerceAtLeast(1)
+
+            appendLine(String(format: "  TRACK %02ld AUDIO", trackNum))
+            appendLine("    TITLE \"\(cleanTrackTitle)\"")
+            if let value = trackPerformer { appendLine("    PERFORMER \"\(value)\"") }
+            if let value = trackSongwriter { appendLine("    SONGWRITER \"\(value)\"") }
+            if isrc.utf16.count == 12 { appendLine("    ISRC \(isrc)") }
+            if !flagSet.isEmpty {
+                let orderedFlags = CueSubcodeFlag.allCases.filter { flagSet.contains($0) }
+                appendLine("    FLAGS \(orderedFlags.map { $0.code }.joined(separator: " "))")
+            }
+
+            if idx == 0 && dataPregapGapSectors > 0 {
+                appendLine("    INDEX 00 \(formatCdMsf(sectorOffset: cursorSector))")
+                cursorSector += dataPregapGapSectors
+                appendLine("    INDEX 01 \(formatCdMsf(sectorOffset: cursorSector))")
+            } else {
+                let pauseFrames = (meta?.index00PauseFrames ?? 0).coerceAtLeast(0)
+                if pauseFrames > 0 && pauseFrames < sectors {
+                    appendLine("    INDEX 00 \(formatCdMsf(sectorOffset: cursorSector))")
+                    appendLine("    INDEX 01 \(formatCdMsf(sectorOffset: cursorSector + pauseFrames))")
+                } else {
+                    appendLine("    INDEX 01 \(formatCdMsf(sectorOffset: cursorSector))")
+                }
+            }
+            cursorSector += sectors
+        }
+        return sb
+    }
+
     struct ParsedCueSheet {
         var discTitle: String
         var discPerformer: String
@@ -298,6 +532,8 @@ enum AudioCdEngine {
         var dataTrackCount: Int = 0
         var firstDataTrackMode: String? = nil
         var fileCount: Int = 0
+        var allFileTracks: [InspectedCueFileTrack] = []
+        var fileNames: [String] = []
     }
 
     static func parseCueSheet(
@@ -305,8 +541,21 @@ enum AudioCdEngine {
         totalBinBytes: Int,
         binUriString: String
     ) -> ParsedCueSheet {
-        let hasBinAttached = totalBinBytes > 0
-        let totalBinSectors = (totalBinBytes / CD_SECTOR_SIZE).coerceAtLeast(0)
+        return parseCueSheetMultiBin(
+            cueText: cueText,
+            attachedBinsByKey: [:],
+            fallbackSingleBytes: totalBinBytes,
+            fallbackSingleUri: binUriString
+        )
+    }
+
+    /// `attachedBinsByKey` keys: "file_idx:<n>" or the lower-cased BIN file name; values are (byteSize, uriString).
+    static func parseCueSheetMultiBin(
+        cueText: String,
+        attachedBinsByKey: [String: (Int, String)],
+        fallbackSingleBytes: Int = 0,
+        fallbackSingleUri: String = ""
+    ) -> ParsedCueSheet {
 
         func quotedValue(_ line: String) -> String? {
             guard let groups = audioRegexFirstMatch("\"([^\"]*)\"", in: line), groups.count > 1 else { return nil }
@@ -333,8 +582,7 @@ enum AudioCdEngine {
 
         var discTitle = ""
         var discPerformer = ""
-        var primaryBinFilename: String? = nil
-        var fileIndex = -1
+        var orderedFilenames = [String]()
         var dataTrackCount = 0
         var firstDataTrackMode: String? = nil
 
@@ -347,7 +595,6 @@ enum AudioCdEngine {
             if line.isEmpty || hasPrefixIgnoreCase(line, "REM ") || line.equalsIgnoreCase("REM") { continue }
 
             if hasPrefixIgnoreCase(line, "FILE ") {
-                fileIndex += 1
                 var rawPath: String
                 if let quoted = quotedValue(line) {
                     rawPath = quoted
@@ -358,15 +605,20 @@ enum AudioCdEngine {
                     }
                     rawPath = stripped.trimmingCharacters(in: .whitespacesAndNewlines).substringBefore(" ")
                 }
-                let cleanName = rawPath
+                var cleanName = rawPath
                     .substringAfterLast("/")
                     .substringAfterLast("\\")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if primaryBinFilename == nil && !audioIsBlank(cleanName) {
-                    primaryBinFilename = cleanName
+                if audioIsBlank(cleanName) {
+                    cleanName = "track_\(orderedFilenames.count + 1).bin"
                 }
+                orderedFilenames.append(cleanName)
                 currentTrack = nil
             } else if hasPrefixIgnoreCase(line, "TRACK ") {
+                if orderedFilenames.isEmpty {
+                    orderedFilenames.append("disc.bin")
+                }
+                let curFileIdx = (orderedFilenames.count - 1).coerceAtLeast(0)
                 let parts = splitWhitespace(line)
                 let num = parts.count > 1 ? (Int(parts[1]) ?? (allTracks.count + 1)) : (allTracks.count + 1)
                 let mode = parts.count > 2 ? parts[2].uppercased() : "AUDIO"
@@ -379,7 +631,8 @@ enum AudioCdEngine {
                     number: num,
                     mode: mode,
                     isAudio: isAudio,
-                    fileIndex: fileIndex.coerceAtLeast(0)
+                    fileIndex: curFileIdx,
+                    binFilename: orderedFilenames[curFileIdx]
                 )
                 allTracks.append(builder)
                 currentTrack = builder
@@ -415,12 +668,26 @@ enum AudioCdEngine {
             }
         }
 
-        var resolved = [InspectedAudioTrack]()
+        let fileCount = orderedFilenames.count
+        func resolveFileBinding(_ fileIdx: Int, _ binName: String) -> (Int, String) {
+            if let byIdx = attachedBinsByKey["file_idx:\(fileIdx)"], byIdx.0 > 0 { return byIdx }
+            if let byName = attachedBinsByKey[binName.lowercased()], byName.0 > 0 { return byName }
+            if fileCount <= 1 && fallbackSingleBytes > 0 {
+                return (fallbackSingleBytes, fallbackSingleUri)
+            }
+            return (0, "")
+        }
+
+        var resolvedAudio = [InspectedAudioTrack]()
+        var resolvedAllTracks = [InspectedCueFileTrack]()
+
         for i in 0..<allTracks.count {
             let cur = allTracks[i]
-            if !cur.isAudio { continue }
+            let (fileBytes, fileUri) = resolveFileBinding(cur.fileIndex, cur.binFilename)
+            let hasFileBin = fileBytes > 0 && !fileUri.isEmpty && !audioIsBlank(fileUri)
+            let fileSectors = (fileBytes / CD_SECTOR_SIZE).coerceAtLeast(0)
             let rawStart = cur.index01Sector ?? cur.index00Sector ?? 0
-            let startSector = hasBinAttached ? rawStart.coerceAtMost(totalBinSectors) : rawStart
+            let startSector = hasFileBin ? rawStart.coerceAtMost(fileSectors) : rawStart
             var nextTrackInSameFile: AudioRawTrackBuilder? = nil
             if i + 1 < allTracks.count, allTracks[i + 1].fileIndex == cur.fileIndex {
                 nextTrackInSameFile = allTracks[i + 1]
@@ -429,33 +696,59 @@ enum AudioCdEngine {
             if let next = nextTrackInSameFile {
                 let nextStart = next.index00Sector ?? next.index01Sector ?? startSector
                 sectorCount = (nextStart - startSector).coerceAtLeast(0)
-            } else if hasBinAttached && fileIndex <= 0 {
-                sectorCount = (totalBinSectors - startSector).coerceAtLeast(0)
+            } else if hasFileBin {
+                sectorCount = (fileSectors - startSector).coerceAtLeast(0)
             } else {
                 sectorCount = 0
             }
-            resolved.append(
-                InspectedAudioTrack(
+            let durationStr = sectorCount > 0 ? formatCdMsf(sectorOffset: sectorCount) : "--:--:--"
+
+            resolvedAllTracks.append(
+                InspectedCueFileTrack(
                     trackNumber: cur.number,
-                    title: audioIfBlank(cur.title, String(format: "Track %02ld", cur.number)),
-                    performer: audioIfBlank(cur.performer, discPerformer),
-                    isrc: cur.isrc,
-                    flags: Set(cur.flags),
-                    startSector: startSector,
+                    trackMode: cur.mode,
+                    isAudio: cur.isAudio,
+                    fileIndex: cur.fileIndex,
+                    binFilename: cur.binFilename,
+                    title: cur.title,
+                    binUriString: fileUri,
+                    fileByteSize: fileBytes,
+                    startSectorInFile: startSector,
                     sectorCount: sectorCount,
-                    durationMsf: sectorCount > 0 ? formatCdMsf(sectorOffset: sectorCount) : "--:--:--",
-                    binUriString: binUriString
+                    durationMsf: durationStr,
+                    isAttached: hasFileBin
                 )
             )
+
+            if cur.isAudio {
+                resolvedAudio.append(
+                    InspectedAudioTrack(
+                        trackNumber: cur.number,
+                        title: audioIfBlank(cur.title, String(format: "Track %02ld", cur.number)),
+                        performer: audioIfBlank(cur.performer, discPerformer),
+                        isrc: cur.isrc,
+                        flags: Set(cur.flags),
+                        startSector: startSector,
+                        sectorCount: sectorCount,
+                        durationMsf: durationStr,
+                        binUriString: fileUri,
+                        binFilename: cur.binFilename,
+                        fileIndex: cur.fileIndex
+                    )
+                )
+            }
         }
+
         return ParsedCueSheet(
             discTitle: discTitle,
             discPerformer: discPerformer,
-            binFilename: primaryBinFilename,
-            tracks: resolved,
+            binFilename: orderedFilenames.first,
+            tracks: resolvedAudio,
             dataTrackCount: dataTrackCount,
             firstDataTrackMode: firstDataTrackMode,
-            fileCount: (fileIndex + 1).coerceAtLeast(0)
+            fileCount: fileCount,
+            allFileTracks: resolvedAllTracks,
+            fileNames: orderedFilenames
         )
     }
 
