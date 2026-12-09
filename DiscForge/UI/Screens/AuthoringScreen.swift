@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 // MARK: - Authoring screen
 
 private enum AuthoringImporter: Identifiable {
-    case files, folder, bootImage, secondaryEfi, cueFile
+    case files, audioFiles, folder, bootImage, secondaryEfi, cueFile
     var id: Int {
         switch self {
         case .files: return 0
@@ -12,6 +12,7 @@ private enum AuthoringImporter: Identifiable {
         case .bootImage: return 2
         case .secondaryEfi: return 3
         case .cueFile: return 4
+        case .audioFiles: return 5
         }
     }
 }
@@ -53,7 +54,7 @@ struct AuthoringScreen: View {
             topBar
             Picker("Section", selection: $selectedTab) {
                 Text("Disc Content").tag(0)
-                Text("Filesystem").tag(1)
+                Text("Filesystem & Info").tag(1)
                 Text("Boot & Output").tag(2)
             }
             .pickerStyle(.segmented)
@@ -67,6 +68,8 @@ struct AuthoringScreen: View {
                     isWide: isWide,
                     dropTargeted: dropTargeted,
                     onAddFiles: { present(.files) },
+                    onAddAudioFiles: { present(.audioFiles) },
+                    onOpenCapacity: { onNavigate(.capacity) },
                     onAddFolder: { present(.folder) },
                     onNewFolder: {
                         newFolderName = "NewFolder"
@@ -129,7 +132,7 @@ struct AuthoringScreen: View {
         .fileImporter(
             isPresented: $showImporter,
             allowedContentTypes: importer == .folder ? [.folder] : [.item],
-            allowsMultipleSelection: importer == .files
+            allowsMultipleSelection: importer == .files || importer == .audioFiles
         ) { result in
             handleImport(result)
         }
@@ -164,7 +167,7 @@ struct AuthoringScreen: View {
             EntryInfoSheet(entry: entry) { infoTarget = nil }
         }
         .sheet(isPresented: $showAudioDiscMeta) {
-            AudioCdDiscMetadataSheet(initial: state.audioCdMetadata) { updated in
+            AudioCdDiscMetadataSheet(initial: state.audioCdMetadata, suggestedDiscId: suggestedDiscId) { updated in
                 viewModel.updateAudioCdMetadata { _ in updated }
                 showAudioDiscMeta = false
             } onCancel: {
@@ -184,6 +187,16 @@ struct AuthoringScreen: View {
         }
     }
 
+    private var suggestedDiscId: String {
+        let tracks: [DiscFile]
+        if state.isMixedAudioDataProject {
+            tracks = AudioCdEngine.collectMixedDataAndAudio(root: state.rootFolder).audioTracks
+        } else {
+            tracks = AudioCdEngine.collectOrderedAudioTracks(root: state.rootFolder)
+        }
+        return AudioCdEngine.computeCddbDiscId(trackSectorCounts: tracks.map { AudioCdEngine.estimateAudioCdTrackSectors(file: $0) })
+    }
+
     private func present(_ kind: AuthoringImporter) {
         importer = kind
         showImporter = true
@@ -193,6 +206,7 @@ struct AuthoringScreen: View {
         guard case .success(let urls) = result, let first = urls.first else { return }
         switch importer {
         case .files: viewModel.addFilesFromURLs(urls)
+        case .audioFiles: viewModel.addAudioTracksFromURLs(urls)
         case .folder: viewModel.importFolderFromURL(first)
         case .bootImage: viewModel.setBootImageURL(first)
         case .secondaryEfi: viewModel.setSecondaryEfiBootImageURL(first)
@@ -204,14 +218,18 @@ struct AuthoringScreen: View {
     private var topBar: some View {
         let isBinCue = state.fsConfig.outputFormat == .binCue
         let subtitle: String
-        if isBinCue && state.capacityConfig.sectorMode == .audio2352 {
+        if state.isMixedAudioDataProject {
+            subtitle = "Audio / Data CD (Mixed-Mode Track 01 + Audio) • BIN + CUE"
+        } else if isBinCue && state.capacityConfig.sectorMode == .audio2352 && state.audioCdMetadata.isEnhancedCdExtra {
+            subtitle = "Enhanced Audio CD (CD-Extra Session 2) • BIN + CUE"
+        } else if isBinCue && state.capacityConfig.sectorMode == .audio2352 {
             subtitle = "Audio CD (CD-DA 16-bit PCM) • BIN + CUE"
         } else {
             subtitle = "\(state.fsConfig.summaryLabel()) • \(state.fsConfig.outputFormat.fileExtension.uppercased())"
         }
         return VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(state.projectName.isBlank ? "Untitled Disc" : state.projectName)
+                Text((state.projectName.isBlank || state.projectName == "Untitled Optical Disc") ? "Untitled Optical Disc" : state.projectName)
                     .font(DiscForgeFont.titleMedium())
                     .foregroundStyle(palette.onSurface)
                     .lineLimit(1)
@@ -302,6 +320,8 @@ private struct DiscContentTab: View {
     let isWide: Bool
     let dropTargeted: Bool
     let onAddFiles: () -> Void
+    let onAddAudioFiles: () -> Void
+    let onOpenCapacity: () -> Void
     let onAddFolder: () -> Void
     let onNewFolder: () -> Void
     let onClear: () -> Void
@@ -316,6 +336,20 @@ private struct DiscContentTab: View {
 
     private var state: DiscProjectUiState { viewModel.projectState }
     private var isAudioCd: Bool { state.capacityConfig.sectorMode == .audio2352 }
+    private var isMixedCd: Bool { state.isMixedAudioDataProject }
+    private var isAudioCapable: Bool { isAudioCd || isMixedCd }
+    private var isEnhanced: Bool { state.audioCdMetadata.isEnhancedCdExtra }
+    private var showFolderSidebar: Bool { !isAudioCd || isEnhanced || isMixedCd }
+    private var isInMixedAudioTracks: Bool { isMixedCd && state.currentFolder.name.equalsIgnoreCase("AUDIO_TRACKS") }
+    private var isInPureAudioTracks: Bool {
+        isAudioCd && !state.currentFolder.name.equalsIgnoreCase("EXTRAS_DATA") && state.currentFolderId == "root"
+    }
+    private var isTrackRowAudio: Bool { isInPureAudioTracks || isInMixedAudioTracks }
+
+    private var audioTracksList: [DiscFile] {
+        if isMixedCd { return AudioCdEngine.collectMixedDataAndAudio(root: state.rootFolder).audioTracks }
+        return AudioCdEngine.collectOrderedAudioTracks(root: state.rootFolder)
+    }
 
     private var entries: [DiscEntry] {
         state.searchQuery.isBlank ? state.displayedEntries : state.searchResults.map { $0.first }
@@ -323,13 +357,18 @@ private struct DiscContentTab: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            if isWide && !isAudioCd {
+            if isWide && showFolderSidebar {
                 folderSidebar
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    DiscCapacityMeterCard(stats: state.capacityStats, capacityConfig: state.capacityConfig)
+                    DiscCapacityMeterCard(stats: state.capacityStats, capacityConfig: state.capacityConfig, onChangeCapacityClick: onOpenCapacity)
+                    AuthorCompressionRatioCard(
+                        estimate: state.compressionEstimate,
+                        onSetManualRatio: { viewModel.setManualCompressionRatio($0) }
+                    )
                     notices
+                    if isAudioCapable { audioControls }
                     toolbar
                     searchAndSort
                     breadcrumbs
@@ -421,21 +460,128 @@ private struct DiscContentTab: View {
     private var toolbar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                PillButton(title: isAudioCd ? "Add Audio Tracks" : "Add Files", systemImage: "doc.badge.plus", prominent: true, action: onAddFiles)
-                if !isAudioCd {
+                if isMixedCd {
+                    PillButton(title: "Add Files", systemImage: "doc.badge.plus", prominent: true, action: onAddFiles)
                     PillButton(title: "Add Folder", systemImage: "folder.badge.plus", action: onAddFolder)
-                }
-                if isAudioCd {
-                    PillButton(title: "Album & Subcodes", systemImage: "opticaldisc", action: onAudioMeta)
-                }
-                if state.fsConfig.outputFormat == .binCue {
-                    PillButton(title: "Edit .CUE", systemImage: "square.and.pencil", action: onOpenCueTab)
-                }
-                if !isAudioCd {
                     PillButton(title: "New Folder", systemImage: "folder.fill.badge.plus", action: onNewFolder)
+                    PillButton(title: "Add Audio Files", systemImage: "music.note.list", prominent: true, action: onAddAudioFiles)
+                    PillButton(title: "Album & Subcodes", systemImage: "opticaldisc", action: onAudioMeta)
+                    if state.fsConfig.outputFormat == .binCue {
+                        PillButton(title: "Edit .CUE", systemImage: "square.and.pencil", action: onOpenCueTab)
+                    }
+                } else {
+                    PillButton(
+                        title: isAudioCd ? "Add Audio Tracks" : "Add Files",
+                        systemImage: "doc.badge.plus",
+                        prominent: true,
+                        action: isAudioCd ? onAddAudioFiles : onAddFiles
+                    )
+                    if !isAudioCd || isEnhanced {
+                        if isAudioCd {
+                            PillButton(title: "Add Files", systemImage: "doc.badge.plus", action: onAddFiles)
+                        }
+                        PillButton(title: "Add Folder", systemImage: "folder.badge.plus", action: onAddFolder)
+                    }
+                    if isAudioCd {
+                        PillButton(title: "Album & Subcodes", systemImage: "opticaldisc", action: onAudioMeta)
+                    }
+                    if state.fsConfig.outputFormat == .binCue {
+                        PillButton(title: "Edit .CUE", systemImage: "square.and.pencil", action: onOpenCueTab)
+                    }
+                    if !isAudioCd || isEnhanced {
+                        PillButton(title: "New Folder", systemImage: "folder.fill.badge.plus", action: onNewFolder)
+                    }
                 }
                 if !state.rootFolder.children.isEmpty {
                     PillButton(title: "Clear All", systemImage: "trash", action: onClear)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var audioControls: some View {
+        let tracks = audioTracksList
+        let totalSectors = tracks.reduce(0) { $0 + AudioCdEngine.estimateAudioCdTrackSectors(file: $1) }
+        let allDcp = !tracks.isEmpty && tracks.allSatisfy { (state.trackMetadataMap[$0.id]?.flags ?? []).contains(.dcp) }
+        DFCard(fill: \.surfaceContainerLow, spacing: 8, padding: 12) {
+            if isAudioCd {
+                ToggleRow(
+                    title: "Enhanced Audio CD (CD-Extra / Blue Book)",
+                    subtitle: "Adds Session 2 bonus data files (EXTRAS_DATA/) alongside Red Book Audio tracks.",
+                    isOn: Binding(
+                        get: { state.audioCdMetadata.isEnhancedCdExtra },
+                        set: { viewModel.toggleEnhancedCdExtra($0) }
+                    )
+                )
+                if isEnhanced {
+                    let extras = state.rootFolder.children.compactMap { $0.asFolder }
+                        .first { $0.name.equalsIgnoreCase("EXTRAS_DATA") || $0.name.equalsIgnoreCase("DATA") }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            DFChip(title: "Audio Tracks (ROOT) (\(tracks.count))", selected: state.currentFolderId == "root") {
+                                viewModel.navigateToFolder("root")
+                            }
+                            if let extras = extras {
+                                DFChip(title: "Session 2: EXTRAS_DATA/ (\(extras.children.count))", selected: state.currentFolderId == extras.id) {
+                                    viewModel.navigateToFolder(extras.id)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if isMixedCd {
+                let dataFolder = state.rootFolder.children.compactMap { $0.asFolder }.first { $0.name.equalsIgnoreCase("DATA") }
+                let audioFolder = state.rootFolder.children.compactMap { $0.asFolder }.first { $0.name.equalsIgnoreCase("AUDIO_TRACKS") }
+                Text("Mixed-Mode CD: Track 01 Data (MODE1/2352) + Audio Tracks 02..N")
+                    .font(DiscForgeFont.titleSmall())
+                    .foregroundStyle(palette.onSurface)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if let dataFolder = dataFolder {
+                            DFChip(title: "Track 01: DATA/ (\(dataFolder.children.count))", selected: state.currentFolderId == dataFolder.id) {
+                                viewModel.navigateToFolder(dataFolder.id)
+                            }
+                        }
+                        if let audioFolder = audioFolder {
+                            DFChip(title: "Tracks 02+: AUDIO_TRACKS/ (\(audioFolder.children.count))", selected: state.currentFolderId == audioFolder.id) {
+                                viewModel.navigateToFolder(audioFolder.id)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !tracks.isEmpty {
+                HStack {
+                    Text("\(tracks.count) Audio Track(s)")
+                        .font(DiscForgeFont.labelMedium())
+                        .foregroundStyle(palette.onSecondaryContainer)
+                    Spacer(minLength: 4)
+                    Text("Est. Runtime: \(AudioCdEngine.formatCdMsf(sectorOffset: totalSectors))")
+                        .font(DiscForgeFont.labelMedium())
+                        .foregroundStyle(palette.primary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(palette.secondaryContainer.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Text("Track Pregap Preset:")
+                        .font(DiscForgeFont.labelMedium())
+                        .foregroundStyle(palette.onSurfaceVariant)
+                    PillButton(title: "Gapless (0s)") { viewModel.applyBatchPregapPreset(pauseFrames: 0) }
+                    PillButton(title: "Standard (2s Pause)") { viewModel.applyBatchPregapPreset(pauseFrames: 150) }
+                    if !tracks.isEmpty {
+                        PillButton(title: "Auto-Tag Titles", systemImage: "wand.and.stars", prominent: true) {
+                            viewModel.autoTagAudioTracksFromFilenames()
+                        }
+                        DFChip(title: "Copy-Permit (DCP)", selected: allDcp) {
+                            viewModel.toggleBatchCopyPermitFlag()
+                        }
+                    }
                 }
             }
         }
@@ -561,9 +707,16 @@ private struct DiscContentTab: View {
 
     private func entryRow(idx: Int, entry: DiscEntry) -> some View {
         let file = entry.asFile
-        let trackNumber: Int? = (isAudioCd && file != nil) ? idx + 1 : nil
-        let trackMeta: AudioTrackMetadata? = (isAudioCd && file != nil) ? state.trackMetadataMap[entry.id] : nil
-        let canReorder = isAudioCd && state.searchQuery.isBlank
+        let isAudioEntry = isTrackRowAudio && file != nil
+        let trackNumber: Int? = {
+            guard isAudioEntry else { return nil }
+            let ordinal = entries.prefix(idx + 1).filter { $0.asFile != nil }.count
+            return isMixedCd ? ordinal + 1 : ordinal
+        }()
+        let trackMeta: AudioTrackMetadata? = isAudioEntry ? state.trackMetadataMap[entry.id] : nil
+        let canReorder = isAudioEntry && state.searchQuery.isBlank
+        let canMoveUp = entries.prefix(idx).contains { $0.asFile != nil } || (!isAudioEntry && idx > 0)
+        let rowIsAudioCd = isAudioCd && !isEnhanced
         let isAudioFile = file.map { DiscFormatRules.isAudioTrackExtension(ext: $0.fileExtension) } ?? false
 
         var title = entry.name
@@ -578,6 +731,11 @@ private struct DiscContentTab: View {
             subtitle = "\(folder.children.count) items • \(CapacityCalculator.formatBytes(bytes: DiscTreeManager.computeFolderSize(folder: folder)))"
         case .file(let f):
             let extLabel = f.fileExtension.isBlank ? "FILE" : f.fileExtension
+            var estMsf = ""
+            if trackNumber != nil {
+                let msf = AudioCdEngine.formatCdMsf(sectorOffset: AudioCdEngine.estimateAudioCdTrackSectors(file: f))
+                if let r = msf.range(of: ":", options: .backwards) { estMsf = " • ~" + String(msf[..<r.lowerBound]) }
+            }
             var audioTag = ""
             if trackNumber != nil && DiscFormatRules.isWavExtension(ext: f.fileExtension) {
                 audioTag = " • 16-bit WAV ready"
@@ -592,7 +750,7 @@ private struct DiscContentTab: View {
                 if !m.pregapMsf.isBlank { parts.append("PREGAP \(m.pregapMsf)") }
             }
             let extra = parts.isEmpty ? "" : " • " + parts.joined(separator: " • ")
-            subtitle = "\(extLabel) • \(CapacityCalculator.formatBytes(bytes: f.source.sizeBytes))\(audioTag)\(extra)"
+            subtitle = "\(extLabel) • \(CapacityCalculator.formatBytes(bytes: f.source.sizeBytes))\(estMsf)\(audioTag)\(extra)"
         }
 
         let icon: String
@@ -627,7 +785,7 @@ private struct DiscContentTab: View {
                     Button { viewModel.moveEntryOrder(entry.id, delta: -1) } label: {
                         Image(systemName: "arrow.up").frame(width: 32, height: 32)
                     }
-                    .disabled(idx == 0)
+                    .disabled(!canMoveUp)
                     .accessibilityLabel("Move track up")
                     Button { viewModel.moveEntryOrder(entry.id, delta: 1) } label: {
                         Image(systemName: "arrow.down").frame(width: 32, height: 32)
@@ -637,14 +795,14 @@ private struct DiscContentTab: View {
                 }
 
                 Menu {
-                    if isAudioCd, let f = file {
+                    if isAudioEntry, let f = file {
                         Button { onTrackMeta(f) } label: { Label("Metadata & Subcodes", systemImage: "square.and.pencil") }
                     }
                     if let f = file, isAudioFile {
                         Button { onExportWav(f) } label: { Label("Convert & Export 16-bit WAV", systemImage: "arrow.triangle.2.circlepath") }
                     }
                     Button { onRename(entry) } label: { Label("Rename", systemImage: "pencil") }
-                    if !isAudioCd {
+                    if !rowIsAudioCd {
                         Button { onMove(entry) } label: { Label("Move to Folder", systemImage: "folder") }
                     }
                     Button { onInfo(entry) } label: { Label("File Info", systemImage: "info.circle") }
@@ -673,7 +831,7 @@ private struct FilesystemMetadataTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if state.capacityConfig.sectorMode == .audio2352 {
+                if state.capacityConfig.sectorMode == .audio2352 || state.isMixedAudioDataProject {
                     audioCard
                 }
                 HStack {
@@ -760,6 +918,16 @@ private struct FilesystemMetadataTab: View {
                             }
                         }
                     }
+                }
+
+                if state.capacityConfig.sectorMode != .audio2352 {
+                    Divider()
+                    CopyProtectionCard(
+                        enabled: state.fsConfig.copyProtectionEnabled,
+                        outputFormat: state.fsConfig.outputFormat,
+                        onToggle: { on in viewModel.updateFileSystemConfig { var c = $0; c.copyProtectionEnabled = on; return c } },
+                        onSwitchToBinCue: { viewModel.updateFileSystemConfig { var c = $0; c.outputFormat = .binCue; return c } }
+                    )
                 }
 
                 if state.activeTemplate?.supportsLegacyAutorunToggle == true {
@@ -851,6 +1019,15 @@ private struct BootAndOutputTab: View {
                     ) {
                         viewModel.updateFileSystemConfig { var c = $0; c.outputFormat = fmt; return c }
                     }
+                }
+
+                if state.capacityConfig.sectorMode != .audio2352 {
+                    CopyProtectionCard(
+                        enabled: state.fsConfig.copyProtectionEnabled,
+                        outputFormat: state.fsConfig.outputFormat,
+                        onToggle: { on in viewModel.updateFileSystemConfig { var c = $0; c.copyProtectionEnabled = on; return c } },
+                        onSwitchToBinCue: { viewModel.updateFileSystemConfig { var c = $0; c.outputFormat = .binCue; return c } }
+                    )
                 }
 
                 if state.fsConfig.outputFormat == .binCue {
@@ -1177,13 +1354,15 @@ private struct EntryInfoSheet: View {
 
 private struct AudioCdDiscMetadataSheet: View {
     @Environment(\.palette) private var palette
+    let suggestedDiscId: String
     let onSave: (AudioCdDiscMetadata) -> Void
     let onCancel: () -> Void
 
     @State private var draft: AudioCdDiscMetadata
 
-    init(initial: AudioCdDiscMetadata, onSave: @escaping (AudioCdDiscMetadata) -> Void, onCancel: @escaping () -> Void) {
+    init(initial: AudioCdDiscMetadata, suggestedDiscId: String = "", onSave: @escaping (AudioCdDiscMetadata) -> Void, onCancel: @escaping () -> Void) {
         _draft = State(initialValue: initial)
+        self.suggestedDiscId = suggestedDiscId
         self.onSave = onSave
         self.onCancel = onCancel
     }
@@ -1195,6 +1374,8 @@ private struct AudioCdDiscMetadataSheet: View {
                     DFTextField(title: "Album Title (TITLE)", text: $draft.albumTitle, autocapitalization: .words)
                     DFTextField(title: "Album Performer / Artist (PERFORMER)", text: $draft.albumPerformer, autocapitalization: .words)
                     DFTextField(title: "Songwriter (SONGWRITER)", text: $draft.songwriter, autocapitalization: .words)
+                    DFTextField(title: "Composer (REM COMPOSER)", text: $draft.composer, autocapitalization: .words)
+                    DFTextField(title: "Arranger (REM ARRANGER)", text: $draft.arranger, autocapitalization: .words)
                     HStack(spacing: 8) {
                         DFTextField(title: "Genre", text: $draft.genre, autocapitalization: .words)
                         DFTextField(title: "Year / Date", text: $draft.date)
@@ -1203,11 +1384,17 @@ private struct AudioCdDiscMetadataSheet: View {
                         get: { draft.catalogMcn },
                         set: { draft.catalogMcn = String($0.filter { $0.isASCII && $0.isNumber }.prefix(13)) }
                     ), keyboard: .numberPad, monospaced: true)
-                    DFTextField(title: "CDDB Disc ID (REM DISCID)", text: Binding(
-                        get: { draft.discId },
-                        set: { draft.discId = String($0.uppercased().prefix(8)) }
-                    ), monospaced: true, autocapitalization: .characters)
+                    HStack(spacing: 8) {
+                        DFTextField(title: "CDDB Disc ID (REM DISCID)", text: Binding(
+                            get: { draft.discId },
+                            set: { draft.discId = String($0.uppercased().prefix(8)) }
+                        ), monospaced: true, autocapitalization: .characters)
+                        if !suggestedDiscId.isEmpty {
+                            PillButton(title: "Auto ID") { draft.discId = suggestedDiscId }
+                        }
+                    }
                     DFTextField(title: "REM COMMENT", text: $draft.comment)
+                    DFTextField(title: "Message / Notes (REM MESSAGE)", text: $draft.message)
                 }
                 .padding(16)
             }
@@ -1293,5 +1480,215 @@ private struct AudioTrackMetadataSheet: View {
             }
         }
         .presentationDetents([.large])
+    }
+}
+
+
+// MARK: - Compression ratio card
+
+private struct AuthorCompressionRatioCard: View {
+    @Environment(\.palette) private var palette
+    let estimate: DiscCompressionEstimate
+    let onSetManualRatio: (Int?) -> Void
+    @State private var manualInputText = ""
+
+    private var syncKey: String { "\(estimate.isManualOverride)-\(estimate.manualRatioPercent ?? -1)" }
+
+    private var roundedRatio: Int { min(max(Int(estimate.compressionRatioPercent.rounded()), 1), 100) }
+
+    private var activePercent: Int {
+        let base = estimate.manualRatioPercent ?? (estimate.originalBytes > 0 ? roundedRatio : 70)
+        return min(max(base, 1), 100)
+    }
+
+    private func whole(_ v: Double) -> String { String(format: "%.0f", v) }
+
+    private var badgeText: String {
+        if estimate.isManualOverride {
+            return "\(estimate.manualRatioPercent ?? roundedRatio)% (Manual)"
+        } else if estimate.originalBytes > 0 {
+            return "\(whole(estimate.compressionRatioPercent))% (\(whole(estimate.spaceSavingsPercent))% saved)"
+        }
+        return "Auto (Add files)"
+    }
+
+    private var note: String {
+        if estimate.isManualOverride {
+            let pct = estimate.manualRatioPercent ?? roundedRatio
+            if estimate.originalBytes > 0 {
+                return "Manual compression ratio set to \(pct)% (\(whole(estimate.spaceSavingsPercent))% target size reduction applied to payload.)"
+            }
+            return "Manual compression ratio set to \(pct)% (\(max(100 - pct, 0))% reduction — add files to apply to disc payload.)"
+        }
+        if estimate.originalBytes == 0 {
+            return "Depends heavily on what is inside the disc image rather than the .ISO format itself — add files to estimate."
+        }
+        if estimate.spaceSavingsPercent >= 45 {
+            return "High compressibility — payload is mostly text, scripts, executables, disk images, or uncompressed PCM."
+        }
+        if estimate.spaceSavingsPercent >= 15 {
+            return "Mixed payload — contains both compressible data and pre-compressed media/archives."
+        }
+        return "Low compressibility — payload is mostly pre-compressed video, audio, images, or ZIP/7z archives (near 1:1 inside .ISO)."
+    }
+
+    var body: some View {
+        DFCard(fill: \.surfaceContainerLow, spacing: 8, padding: 14) {
+            HStack {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .foregroundStyle(palette.primary)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Compression Ratio")
+                            .font(DiscForgeFont.titleSmall())
+                            .foregroundStyle(palette.onSurface)
+                        Text(estimate.isManualOverride ? "Manual Target Override" : "Auto (Content-Based)")
+                            .font(DiscForgeFont.labelSmall())
+                            .foregroundStyle(palette.onSurfaceVariant)
+                    }
+                }
+                Spacer(minLength: 4)
+                Text(badgeText)
+                    .font(DiscForgeFont.labelMedium())
+                    .foregroundStyle(estimate.isManualOverride ? palette.onTertiaryContainer : palette.onPrimaryContainer)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        estimate.isManualOverride ? palette.tertiaryContainer : palette.primaryContainer,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    DFChip(title: "Auto", selected: !estimate.isManualOverride) { onSetManualRatio(nil) }
+                    ForEach([15, 35, 50, 75, 95], id: \.self) { pct in
+                        DFChip(title: "\(pct)%", selected: estimate.isManualOverride && estimate.manualRatioPercent == pct) {
+                            onSetManualRatio(pct)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                Slider(
+                    value: Binding(
+                        get: { Double(activePercent) },
+                        set: { v in
+                            let rounded = min(max(Int(v.rounded()), 1), 100)
+                            manualInputText = String(rounded)
+                            onSetManualRatio(rounded)
+                        }
+                    ),
+                    in: 1...100
+                )
+                HStack(spacing: 2) {
+                    TextField("Ratio %", text: Binding(
+                        get: { manualInputText },
+                        set: { raw in
+                            let digits = String(raw.filter { $0.isASCII && $0.isNumber }.prefix(3))
+                            manualInputText = digits
+                            if let pct = Int(digits), (1...100).contains(pct) { onSetManualRatio(pct) }
+                        }
+                    ))
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+                    .font(DiscForgeFont.bodyMedium())
+                    .frame(width: 52)
+                    Text("%").font(DiscForgeFont.bodyMedium()).foregroundStyle(palette.onSurfaceVariant)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 40)
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.outline, lineWidth: 1))
+            }
+
+            if estimate.originalBytes > 0 {
+                ProgressView(value: min(max(estimate.compressionRatioPercent / 100.0, 0), 1))
+                    .tint(estimate.spaceSavingsPercent >= 35 ? palette.success : palette.primary)
+                HStack {
+                    Text("Payload: \(CapacityCalculator.formatBytes(bytes: estimate.originalBytes))")
+                        .font(DiscForgeFont.labelSmall())
+                        .foregroundStyle(palette.onSurfaceVariant)
+                    Spacer(minLength: 4)
+                    Text("Est. Archive (.zip/.7z): \(CapacityCalculator.formatBytes(bytes: estimate.estimatedCompressedBytes))")
+                        .font(DiscForgeFont.labelSmall())
+                        .foregroundStyle(palette.primary)
+                }
+                HStack {
+                    Text("Compressible: \(CapacityCalculator.formatBytes(bytes: estimate.compressibleBytes))")
+                        .font(DiscForgeFont.labelSmall())
+                        .foregroundStyle(palette.success)
+                    Spacer(minLength: 4)
+                    Text("Pre-compressed: \(CapacityCalculator.formatBytes(bytes: estimate.incompressibleBytes))")
+                        .font(DiscForgeFont.labelSmall())
+                        .foregroundStyle(palette.onSurfaceVariant)
+                }
+            }
+
+            Text(note)
+                .font(DiscForgeFont.bodySmall())
+                .foregroundStyle(palette.onSurfaceVariant)
+            Text("Note: Compression ratio depends heavily on what files are inside the disc image rather than the .ISO format itself.")
+                .font(DiscForgeFont.labelSmall())
+                .foregroundStyle(palette.onSurfaceVariant)
+        }
+        .onChange(of: syncKey, initial: true) { _, _ in
+            manualInputText = String(estimate.manualRatioPercent ?? roundedRatio)
+        }
+    }
+}
+
+// MARK: - Copy protection card
+
+private struct CopyProtectionCard: View {
+    @Environment(\.palette) private var palette
+    let enabled: Bool
+    let outputFormat: OutputImageFormat
+    let onToggle: (Bool) -> Void
+    let onSwitchToBinCue: () -> Void
+
+    var body: some View {
+        DFCard(fill: \.surfaceContainerLow, spacing: 8, padding: 14) {
+            HStack {
+                HStack(spacing: 8) {
+                    Image(systemName: enabled ? "lock.fill" : "lock.open")
+                        .foregroundStyle(enabled ? palette.tertiary : palette.onSurfaceVariant)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Copy Protection (\(enabled ? "On" : "Off"))")
+                            .font(DiscForgeFont.titleSmall())
+                            .foregroundStyle(palette.onSurface)
+                        Text(enabled
+                             ? "ECMA-119 PVD Copyright Marker & Protection Flag Active"
+                             : "Standard unprotected optical data sectors")
+                            .font(DiscForgeFont.labelSmall())
+                            .foregroundStyle(palette.onSurfaceVariant)
+                    }
+                }
+                Spacer(minLength: 4)
+                Toggle("", isOn: Binding(get: { enabled }, set: onToggle)).labelsHidden()
+            }
+            Text("Optical discs (CD, DVD, or console discs) can include anti-copying mechanisms in their data structure, file layout, or encryption. Standard .ISO files only capture plain 2048-byte data sectors, so they often fail to preserve physical/low-level protections without raw formats like BIN/CUE or MDF/MDS.")
+                .font(DiscForgeFont.bodySmall())
+                .foregroundStyle(palette.onSurfaceVariant)
+            if enabled {
+                let isIso = outputFormat == .iso
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(isIso
+                         ? "Plain .ISO mode: DiscForge will stamp the ECMA-119 PVD Copyright/Protection identifier (COPY_PROTECTED_MEDIA;1), but 2048-byte .ISO sectors cannot hold raw subchannel or EDC/ECC protection rings."
+                         : "Raw BIN/CUE (2352 B/sector) active: Sync headers, EDC fields, PVD protection identifier, and CUE protection remarks (REM COPY_PROTECTION ON) will be written.")
+                        .font(DiscForgeFont.labelSmall())
+                        .foregroundStyle(palette.onSurface)
+                    if isIso {
+                        PillButton(title: "Switch to BIN/CUE (2352 B/sector)", action: onSwitchToBinCue)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    (isIso ? palette.warning.opacity(0.16) : palette.success.opacity(0.14)),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+            }
+        }
     }
 }

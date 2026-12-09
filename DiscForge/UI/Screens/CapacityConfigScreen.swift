@@ -101,7 +101,7 @@ struct CapacityConfigScreen: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Optical Disc Capacity Configuration").font(DiscForgeFont.headlineSmall())
 
-                    DiscCapacityMeterCard(stats: capacityStats, capacityConfig: capacityConfig)
+                    DiscUsageIndicator(stats: capacityStats, capacityConfig: capacityConfig)
 
                     DFTextField(title: "Disc Volume Label", text: Binding(
                         get: { labelDraft },

@@ -114,10 +114,25 @@ struct DiscUtilsScreen: View {
                     get: { lbaInput },
                     set: { lbaInput = String($0.filter { $0.isNumber }.prefix(10)) }
                 ), keyboard: .numberPad, monospaced: true)
-                DFSecondaryButton(title: "Read Sector") {
+                Button {
+                    viewModel.readDiscUtilsSector(max(viewModel.discUtilsSectorLba - 1, 0))
+                } label: {
+                    Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                }
+                .buttonStyle(.bordered)
+                .disabled(viewModel.discUtilsSectorLba <= 0)
+                .accessibilityLabel("Previous sector")
+                Button {
+                    viewModel.readDiscUtilsSector(viewModel.discUtilsSectorLba + 1)
+                } label: {
+                    Image(systemName: "chevron.right").frame(width: 44, height: 44)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Next sector")
+                DFSecondaryButton(title: "Read") {
                     viewModel.readDiscUtilsSector(max(Int(lbaInput) ?? 0, 0))
                 }
-                .frame(maxWidth: 140)
+                .frame(maxWidth: 100)
             }
             ScrollView(.horizontal) {
                 Text(hex)

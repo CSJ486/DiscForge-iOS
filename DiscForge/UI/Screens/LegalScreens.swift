@@ -78,9 +78,9 @@ struct OpenSourceLicensesScreen: View {
             "Used for asynchronous streaming sector writers, audio/video image conversion pipelines, and structured concurrency."
         ),
         (
-            "ECMA-119, OSTA UDF, El Torito, Red Book, RFC 9639 & ISO 11172-3",
+            "ECMA-119, OSTA UDF, El Torito, Red Book & RFC 9639",
             "Open Industry Format Specifications",
-            "Used natively in pure Swift by DiscForge for offline ISO/UDF mastering, El Torito bootable discs, FLAC lossless audio ripping, and MPEG-1 Layer III 320 kbps CBR audio ripping."
+            "Used natively in pure Swift by DiscForge for offline ISO/UDF mastering, El Torito bootable discs, and lossless WAV / FLAC Audio CD ripping."
         )
     ]
 
@@ -142,7 +142,7 @@ struct PrivacyPolicyScreen: View {
                     Text("DiscForge accesses only the specific files, folders, and output destinations you explicitly pick via the iOS system file picker. Access is granted by iOS for the picked items only and is used so authored projects can read source files without unnecessary copies.")
                         .font(DiscForgeFont.bodySmall())
                     LegalHeading(text: "Local Preferences & Cache")
-                    Text("App settings (theme mode, default authoring profile, recent project list) are stored solely in the app's private preferences. Temporary files used during compressed boot image (.imz) unpacking or audio transcoding live in app cache storage and are cleaned up automatically.")
+                    Text("App settings (theme mode, default authoring profile, and notification preferences) are stored solely in the app's private preferences. Temporary files used during compressed boot image (.imz) unpacking or audio transcoding live in app cache storage and are cleaned up automatically.")
                         .font(DiscForgeFont.bodySmall())
                     LegalHeading(text: "Notifications")
                     Text("If you allow notifications, DiscForge posts local notifications about long-running tasks. No push services are used and no data leaves your device.")

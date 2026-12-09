@@ -5,16 +5,50 @@ struct SettingsScreen: View {
 
     let settings: AppSettings
     let onUpdateSettings: (@escaping (AppSettings) -> AppSettings) -> Void
-    let onClearRecentProjects: () -> Void
     var onOpenAbout: () -> Void = {}
     var onOpenLicense: () -> Void = {}
     var onOpenOpenSourceLicenses: () -> Void = {}
     var onOpenPrivacyPolicy: () -> Void = {}
 
+    @State private var showLanguageSheet = false
+
+    private var selectedLanguage: AppLanguage { AppLanguage.fromCode(settings.languageCode) }
+    private var resolvedLanguage: AppLanguage { AppLanguage.resolveEffective(settings.languageCode) }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Settings").font(DiscForgeFont.headlineSmall())
+
+                Text("App Language").font(DiscForgeFont.titleMedium())
+                DFCaption(text: "Choose the display language. DiscForge follows the system language by default.")
+                Button {
+                    showLanguageSheet = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "globe").foregroundStyle(palette.primary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(selectedLanguage == .system
+                                 ? "System Default (\(resolvedLanguage.nativeName))"
+                                 : selectedLanguage.nativeName)
+                                .font(DiscForgeFont.titleSmall())
+                                .lineLimit(1)
+                            DFCaption(text: selectedLanguage == .system
+                                      ? "\(resolvedLanguage.englishName) • 26+ languages"
+                                      : selectedLanguage.englishName)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.up.chevron.down").foregroundStyle(palette.onSurfaceVariant)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                    .background(palette.surfaceContainerLow, in: RoundedRectangle(cornerRadius: DiscForgeRadius.medium, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings_language_button")
+
+                Divider()
 
                 Text("Appearance").font(DiscForgeFont.titleMedium())
                 HStack(spacing: 8) {
@@ -75,7 +109,6 @@ struct SettingsScreen: View {
                 ) { checked in onUpdateSettings { var s = $0; s.keepAliveForegroundService = checked; return s } }
 
                 Divider()
-                DFSecondaryButton(title: "Clear Recent Projects History", systemImage: "trash", action: onClearRecentProjects)
                 DFPrimaryButton(title: "About DiscForge, Creator & Links", systemImage: "info.circle", action: onOpenAbout)
 
                 Divider()
@@ -87,6 +120,12 @@ struct SettingsScreen: View {
             .padding(16)
         }
         .background(palette.background)
+        .sheet(isPresented: $showLanguageSheet) {
+            LanguagePickerSheet(selected: selectedLanguage, resolved: resolvedLanguage) { lang in
+                onUpdateSettings { var s = $0; s.languageCode = lang.code; return s }
+                showLanguageSheet = false
+            }
+        }
     }
 
     private func toggleRow(title: String, detail: String, isOn: Bool, onChange: @escaping (Bool) -> Void) -> some View {
@@ -98,6 +137,72 @@ struct SettingsScreen: View {
             Toggle("", isOn: Binding(get: { isOn }, set: onChange))
                 .labelsHidden()
                 .accessibilityLabel(title)
+        }
+    }
+}
+
+private struct LanguagePickerSheet: View {
+    @Environment(\.palette) private var palette
+    @Environment(\.dismiss) private var dismiss
+
+    let selected: AppLanguage
+    let resolved: AppLanguage
+    let onPick: (AppLanguage) -> Void
+
+    @State private var query = ""
+
+    private var filtered: [AppLanguage] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty { return AppLanguage.allCases }
+        return AppLanguage.allCases.filter {
+            $0.englishName.localizedCaseInsensitiveContains(q)
+                || $0.nativeName.localizedCaseInsensitiveContains(q)
+                || $0.code.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(filtered) { lang in
+                Button {
+                    onPick(lang)
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(lang == .system ? "System Default" : lang.nativeName)
+                                    .font(DiscForgeFont.titleSmall())
+                                    .fontWeight(selected == lang ? .bold : .medium)
+                                    .foregroundStyle(selected == lang ? palette.primary : palette.onSurface)
+                                if lang.isRtl {
+                                    Text("RTL")
+                                        .font(DiscForgeFont.labelSmall())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(palette.secondaryContainer, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                }
+                            }
+                            DFCaption(text: lang == .system ? resolved.nativeName : lang.englishName)
+                        }
+                        Spacer(minLength: 0)
+                        if selected == lang {
+                            Image(systemName: "checkmark").foregroundStyle(palette.primary)
+                        }
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("lang_option_\(lang.code)")
+            }
+            .searchable(text: $query, prompt: "Search languages")
+            .navigationTitle("Select Language")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
         }
     }
 }
