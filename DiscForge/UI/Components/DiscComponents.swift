@@ -221,79 +221,16 @@ struct DFProcessingOverlay: View {
 // MARK: - Capacity meter
 
 struct DiscCapacityMeterCard: View {
-    @Environment(\.palette) private var palette
     let stats: DiscCapacityStats
     let capacityConfig: DiscCapacityConfig
-
-    private var barColor: Color {
-        if stats.exceedsCapacity { return palette.error }
-        if stats.percentConsumed > 85 { return palette.warning }
-        return palette.primary
-    }
+    var onChangeCapacityClick: (() -> Void)? = nil
 
     var body: some View {
-        DFCard {
-            HStack {
-                HStack(spacing: 8) {
-                    Image(systemName: "opticaldisc").foregroundStyle(barColor)
-                    Text(capacityConfig.mediaPreset.displayName).font(DiscForgeFont.titleSmall())
-                }
-                Spacer()
-                Text(String(format: "%.1f%%", Double(stats.percentConsumed)))
-                    .font(DiscForgeFont.labelLarge())
-                    .foregroundStyle(barColor)
-            }
-
-            ProgressView(value: Double((stats.percentConsumed / 100).coerceIn(0, 1)))
-                .tint(barColor)
-                .scaleEffect(x: 1, y: 2, anchor: .center)
-                .padding(.vertical, 3)
-
-            HStack(alignment: .top) {
-                MetricMiniLabel(title: "Payload", value: CapacityCalculator.formatBytes(bytes: stats.usedDataBytes))
-                Spacer()
-                MetricMiniLabel(title: "Metadata", value: CapacityCalculator.formatBytes(bytes: stats.metadataOverheadBytes))
-                Spacer()
-                MetricMiniLabel(title: "Available", value: CapacityCalculator.formatBytes(bytes: stats.availableCapacityBytes))
-                Spacer()
-                MetricMiniLabel(
-                    title: capacityConfig.fullCapacityPadding ? "Padded Image" : "Est. Image",
-                    value: CapacityCalculator.formatBytes(bytes: stats.estimatedImageBytes)
-                )
-            }
-
-            HStack {
-                DFCaption(text: "\(stats.fileCount) files • \(stats.folderCount) folders", mono: true)
-                Spacer()
-                DFCaption(
-                    text: "\(stats.totalSectorsRequired) / \(stats.discTotalSectors) sectors (\(capacityConfig.sectorMode.userDataBytes) B)",
-                    mono: true
-                )
-            }
-
-            if stats.exceedsCapacity {
-                Text("Payload exceeds selected disc capacity. Switch to DVD/Blu-ray or Custom Capacity.")
-                    .font(DiscForgeFont.bodySmall())
-                    .foregroundStyle(palette.error)
-            }
-        }
-    }
-}
-
-private struct MetricMiniLabel: View {
-    @Environment(\.palette) private var palette
-    let title: String
-    let value: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(DiscForgeFont.labelSmall())
-                .foregroundStyle(palette.onSurfaceVariant)
-            Text(value)
-                .font(DiscForgeFont.bodySmall())
-                .fontWeight(.semibold)
-        }
+        DiscUsageIndicator(
+            stats: stats,
+            capacityConfig: capacityConfig,
+            onChangeCapacityClick: onChangeCapacityClick
+        )
     }
 }
 
