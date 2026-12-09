@@ -5,10 +5,24 @@ import UniformTypeIdentifiers
 struct DiscForgeApp: App {
     @State private var viewModel = DiscForgeViewModel()
 
+    private var appLocale: Locale {
+        if let id = AppLanguage.fromCode(viewModel.settings.languageCode).localeIdentifier {
+            return Locale(identifier: id)
+        }
+        return Locale.current
+    }
+
+    private var appLayoutDirection: LayoutDirection {
+        let language = AppLanguage.resolveEffective(viewModel.settings.languageCode)
+        return language.isRtl ? .rightToLeft : .leftToRight
+    }
+
     var body: some Scene {
         WindowGroup {
             DiscForgeRootView(viewModel: viewModel)
                 .discForgeTheme(mode: viewModel.settings.themeMode)
+                .environment(\.locale, appLocale)
+                .environment(\.layoutDirection, appLayoutDirection)
         }
     }
 }
@@ -243,7 +257,7 @@ struct DiscForgeRootView: View {
         case .dashboard:
             DashboardScreen(
                 projectState: viewModel.projectState,
-                recentProjects: viewModel.recentProjects,
+                inspectedImage: viewModel.inspectedImage,
                 onNewDiscImage: {
                     viewModel.createNewBlankProject()
                     navigate(.author)
@@ -306,14 +320,13 @@ struct DiscForgeRootView: View {
                 selectedTab = .author
             })
         case .converter:
-            DiscConverterScreen(viewModel: viewModel)
+            DiscConverterScreen(viewModel: viewModel, onOpenExplorer: { navigate(.explorer) })
         case .discutils:
             DiscUtilsScreen(viewModel: viewModel)
         case .settings:
             SettingsScreen(
                 settings: viewModel.settings,
                 onUpdateSettings: { transform in viewModel.updateSettings(transform) },
-                onClearRecentProjects: { viewModel.clearRecentProjects() },
                 onOpenAbout: { navigate(.about) },
                 onOpenLicense: { navigate(.license) },
                 onOpenOpenSourceLicenses: { navigate(.openSourceLicenses) },
