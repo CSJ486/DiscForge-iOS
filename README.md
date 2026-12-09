@@ -2,11 +2,6 @@
 
 DiscForge is an offline-first native optical-disc authoring and image-management app for iPhone and iPad. The project is written in Swift and SwiftUI and targets **iOS 18.0 or later**.
 
-## Build use
-
-This app was building using **Claude Sonnet 5.5** from Claude.
-
-
 ## Features
 
 - ISO 9660 authoring (Levels 1–3), Joliet and Rock Ridge metadata.
@@ -49,7 +44,7 @@ xcodebuild test \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 ```
 
-The `DiscForgeTests` target contains XCTest coverage for binary primitives, file-name normalization, floppy geometries and image conversion formats.
+The `DiscForgeTests` target contains XCTest coverage for `AppSettings` JSON Codable round-trips, binary primitives, file-name normalization, floppy geometries, UDF metadata, and image conversion formats.
 
 ## GitHub Actions
 
@@ -93,3 +88,8 @@ Add `APPETIZE_API_TOKEN` as a repository Actions secret. Optionally add `APPETIZ
 - `DiscForge/UI` — SwiftUI screens, components and theme.
 - `DiscForgeTests` — XCTest suite.
 - `.github/scripts` — reproducible project generation, source validation, IPA packaging and checksum helpers.
+### Recent compiler compatibility fix
+
+- Fixed the sector hex-dump ASCII renderer to use the non-failable `Unicode.Scalar(UInt8)` initializer directly.
+- Added an XCTest regression test covering printable ASCII and non-printable byte replacement.
+
