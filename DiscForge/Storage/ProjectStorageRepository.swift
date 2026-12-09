@@ -2,6 +2,7 @@ import Foundation
 
 struct AppSettings: Equatable, Codable {
     var themeMode: ThemeMode = .system
+    var languageCode: String = "system"
     var defaultFileSystemPreset: FileSystemPreset = .iso9660Joliet
     var defaultMediaPreset: DiscMediaPreset = .cdR700
     var preserveLegacyVcdFiles: Bool = true
@@ -17,6 +18,7 @@ final class ProjectStorageRepository {
 
     private enum Keys {
         static let themeMode = "theme_mode"
+        static let appLanguage = "app_language"
         static let defaultFs = "default_fs"
         static let defaultMedia = "default_media"
         static let preserveLegacyVcd = "preserve_legacy_vcd"
@@ -42,6 +44,7 @@ final class ProjectStorageRepository {
     func loadSettings() -> AppSettings {
         var s = AppSettings()
         if let raw = defaults.string(forKey: Keys.themeMode), let v = ThemeMode(rawValue: raw) { s.themeMode = v }
+        s.languageCode = defaults.string(forKey: Keys.appLanguage) ?? "system"
         if let raw = defaults.string(forKey: Keys.defaultFs), let v = FileSystemPreset(rawValue: raw) { s.defaultFileSystemPreset = v }
         if let raw = defaults.string(forKey: Keys.defaultMedia), let v = DiscMediaPreset(rawValue: raw) { s.defaultMediaPreset = v }
         s.preserveLegacyVcdFiles = bool(Keys.preserveLegacyVcd, default: true)
@@ -55,6 +58,7 @@ final class ProjectStorageRepository {
 
     func saveSettings(_ s: AppSettings) {
         defaults.set(s.themeMode.rawValue, forKey: Keys.themeMode)
+        defaults.set(s.languageCode, forKey: Keys.appLanguage)
         defaults.set(s.defaultFileSystemPreset.rawValue, forKey: Keys.defaultFs)
         defaults.set(s.defaultMediaPreset.rawValue, forKey: Keys.defaultMedia)
         defaults.set(s.preserveLegacyVcdFiles, forKey: Keys.preserveLegacyVcd)
