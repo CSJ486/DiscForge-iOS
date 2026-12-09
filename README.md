@@ -2,6 +2,11 @@
 
 DiscForge is an offline-first native optical-disc authoring and image-management app for iPhone and iPad. The project is written in Swift and SwiftUI and targets **iOS 18.0 or later**.
 
+## Build use
+
+This app was building using **Claude Sonnet 5.5** from Claude.
+
+
 ## Features
 
 - ISO 9660 authoring (Levels 1–3), Joliet and Rock Ridge metadata.
