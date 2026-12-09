@@ -185,6 +185,7 @@ struct FileSystemConfig: Equatable {
     var udfRevision: UdfRevision = .rev102
     var outputFormat: OutputImageFormat = .iso
     var sectorMode: SectorMode = .mode1_2048
+    var copyProtectionEnabled: Bool = false
 
     var usesIso9660: Bool { preset.hasIso9660 }
     var usesJoliet: Bool { preset.hasJoliet || (preset.hasIso9660 && includeJoliet) }
@@ -198,6 +199,7 @@ struct FileSystemConfig: Equatable {
         if usesJoliet { parts.append("Joliet") }
         if includeRockRidge && usesIso9660 { parts.append("Rock Ridge") }
         if usesUdf { parts.append(udfRevision.label) }
+        if copyProtectionEnabled { parts.append("Copy-Protected") }
         return parts.joined(separator: " + ")
     }
 }
@@ -305,6 +307,18 @@ struct DiscCapacityStats: Equatable {
     var discTotalSectors: Int
     var percentConsumed: Float
     var exceedsCapacity: Bool
+}
+
+struct DiscCompressionEstimate: Equatable {
+    var originalBytes: Int
+    var estimatedCompressedBytes: Int
+    var compressionRatioPercent: Double
+    var spaceSavingsPercent: Double
+    var compressibleBytes: Int
+    var incompressibleBytes: Int
+    var dominantContentNote: String
+    var isManualOverride: Bool = false
+    var manualRatioPercent: Int? = nil
 }
 
 struct DiscMetadata: Equatable {
@@ -697,6 +711,20 @@ struct ImageInspectionResult: Equatable {
     var isAudioCd: Bool = false
     var audioTracks: [InspectedAudioTrack] = []
     var cueSheetSource: String? = nil
+    var hasCopyProtection: Bool = false
+    var copyProtectionScheme: String? = nil
+    var copyProtectionDetails: String? = nil
+    var cueFileTracks: [InspectedCueFileTrack] = []
+}
+
+enum DiscAuthoringMode: String, CaseIterable, Identifiable {
+    case standardData = "STANDARD_DATA"
+    case audioCdStandard = "AUDIO_CD_STANDARD"
+    case audioCdEnhanced = "AUDIO_CD_ENHANCED"
+    case mixedAudioData = "MIXED_AUDIO_DATA"
+
+    var id: String { rawValue }
+    var name: String { rawValue }
 }
 
 struct ImageChecksumResult: Equatable {
@@ -740,11 +768,15 @@ struct AudioCdDiscMetadata: Equatable {
     var albumTitle: String = ""
     var albumPerformer: String = ""
     var songwriter: String = ""
+    var composer: String = ""
+    var arranger: String = ""
     var genre: String = "Audio CD"
     var date: String = ""
     var catalogMcn: String = ""
     var discId: String = ""
     var comment: String = "Authored with DiscForge Audio CD Engine (16-bit 44.1 kHz PCM)"
+    var message: String = ""
+    var isEnhancedCdExtra: Bool = false
 }
 
 struct AudioTrackMetadata: Equatable {
@@ -761,7 +793,6 @@ struct AudioTrackMetadata: Equatable {
 enum AudioRipFormat: String, CaseIterable, Identifiable {
     case wav = "WAV"
     case flac = "FLAC"
-    case mp3_320 = "MP3_320"
 
     var id: String { rawValue }
     var name: String { rawValue }
@@ -770,7 +801,6 @@ enum AudioRipFormat: String, CaseIterable, Identifiable {
         switch self {
         case .wav: return "wav"
         case .flac: return "flac"
-        case .mp3_320: return "mp3"
         }
     }
 
@@ -778,7 +808,6 @@ enum AudioRipFormat: String, CaseIterable, Identifiable {
         switch self {
         case .wav: return "audio/wav"
         case .flac: return "audio/flac"
-        case .mp3_320: return "audio/mpeg"
         }
     }
 
@@ -786,7 +815,6 @@ enum AudioRipFormat: String, CaseIterable, Identifiable {
         switch self {
         case .wav: return "WAV (16-bit 44.1 kHz PCM)"
         case .flac: return "FLAC (Lossless 16-bit)"
-        case .mp3_320: return "MP3 (320 kbps CBR)"
         }
     }
 }
@@ -801,8 +829,36 @@ struct InspectedAudioTrack: Equatable, Identifiable {
     var sectorCount: Int
     var durationMsf: String
     var binUriString: String
+    var binFilename: String = ""
+    var fileIndex: Int = 0
 
     var id: Int { trackNumber }
+}
+
+struct InspectedCueFileTrack: Equatable, Identifiable {
+    var trackNumber: Int
+    var trackMode: String
+    var isAudio: Bool
+    var fileIndex: Int
+    var binFilename: String
+    var title: String = ""
+    var binUriString: String = ""
+    var fileByteSize: Int = 0
+    var startSectorInFile: Int = 0
+    var sectorCount: Int = 0
+    var durationMsf: String = "--:--:--"
+    var isAttached: Bool = false
+
+    var id: Int { trackNumber }
+}
+
+struct AudioPreviewState: Equatable {
+    var trackNumber: Int
+    var trackTitle: String
+    var currentMsf: String = "00:00:00"
+    var totalMsf: String = "00:00:00"
+    var progress: Double = 0
+    var isPlaying: Bool = true
 }
 
 // MARK: - Floppy and converters
@@ -849,6 +905,8 @@ enum FloppyPreset: String, CaseIterable, Identifiable {
 enum DiscConvertFormat: String, CaseIterable, Identifiable {
     case iso = "ISO"
     case binCue = "BIN_CUE"
+    case ccdImg = "CCD_IMG"
+    case chd = "CHD"
     case mdfMds = "MDF_MDS"
     case imgRaw = "IMG_RAW"
 
@@ -859,8 +917,19 @@ enum DiscConvertFormat: String, CaseIterable, Identifiable {
         switch self {
         case .iso: return "iso"
         case .binCue: return "bin"
+        case .ccdImg: return "img"
+        case .chd: return "chd"
         case .mdfMds: return "mdf"
         case .imgRaw: return "img"
+        }
+    }
+
+    var sidecarExtension: String? {
+        switch self {
+        case .binCue: return "cue"
+        case .ccdImg: return "ccd"
+        case .mdfMds: return "mds"
+        default: return nil
         }
     }
 
@@ -868,6 +937,8 @@ enum DiscConvertFormat: String, CaseIterable, Identifiable {
         switch self {
         case .iso: return "ISO (.iso)"
         case .binCue: return "BIN / CUE (.bin + .cue)"
+        case .ccdImg: return "CCD / IMG (.img + .ccd)"
+        case .chd: return "MAME CHD (.chd)"
         case .mdfMds: return "MDF / MDS (.mdf + .mds)"
         case .imgRaw: return "Raw Optical IMG (.img)"
         }
@@ -877,10 +948,119 @@ enum DiscConvertFormat: String, CaseIterable, Identifiable {
         switch self {
         case .iso: return "Standard 2048 B/sector optical disc image"
         case .binCue: return "Raw 2352 B/sector image with CUE track sheet"
+        case .ccdImg: return "CloneCD raw optical image + .ccd TOC & track descriptor"
+        case .chd: return "Compressed Hunks of Data optical archive with track metadata"
         case .mdfMds: return "Alcohol 120% raw 2352 B image + Media Descriptor sidecar"
         case .imgRaw: return "Unpacked 2048 B/sector raw optical image"
         }
     }
+}
+
+enum ChdOutputMode: String, CaseIterable, Identifiable {
+    case v4Zlib = "V4_ZLIB"
+    case v5Uncompressed = "V5_UNCOMPRESSED"
+
+    var id: String { rawValue }
+    var name: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .v4Zlib: return "CHD v4 (Zlib Compressed)"
+        case .v5Uncompressed: return "CHD v5 (Uncompressed 4B Map)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .v4Zlib: return "v4 Zlib"
+        case .v5Uncompressed: return "v5 Uncompressed"
+        }
+    }
+}
+
+enum ConverterSectorOverride: String, CaseIterable, Identifiable {
+    case auto = "AUTO"
+    case mode1 = "MODE_1"
+    case mode2Xa = "MODE_2_XA"
+
+    var id: String { rawValue }
+    var name: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto (Detect from Source)"
+        case .mode1: return "Force Mode 1 (2048 B Data)"
+        case .mode2Xa: return "Force Mode 2 / XA (CD-ROM XA)"
+        }
+    }
+}
+
+struct DiscTrackDescriptor: Equatable, Identifiable {
+    var trackNumber: Int
+    /// "MODE1", "MODE1_RAW", "MODE2_RAW", "AUDIO"
+    var modeLabel: String
+    var sectorSize: Int = 2352
+    var startLba: Int = 0
+    var frameCount: Int = 0
+    var pregapFrames: Int = 0
+    var controlFlags: Int = 0x14
+    var isAudio: Bool = false
+    var isMode2: Bool = false
+
+    var id: Int { trackNumber }
+}
+
+struct ParsedCueOrCcdSheet: Equatable {
+    /// "CloneCD (.ccd)" or "CUE Sheet (.cue)"
+    var formatLabel: String
+    var version: String = "3"
+    var sessions: Int = 1
+    var tocEntries: Int = 0
+    var dataTracksScrambled: Bool = false
+    var referencedImageFilename: String? = nil
+    var tracks: [DiscTrackDescriptor] = []
+    var rawText: String = ""
+}
+
+struct ChdImageHeaderInfo: Equatable {
+    var version: Int
+    var compressionLabel: String
+    var isReadableCodec: Bool
+    var logicalBytes: Int
+    var hunkBytes: Int
+    var unitBytes: Int
+    var totalHunks: Int
+    var totalFrames: Int
+    var rawSha1Hex: String
+    var sha1Hex: String
+    var tracks: [DiscTrackDescriptor] = []
+    var metadataTags: [String] = []
+    var unsupportedCodecReason: String? = nil
+}
+
+struct DiscConversionOptions: Equatable {
+    var sectorOverride: ConverterSectorOverride = .auto
+    var chdOutputMode: ChdOutputMode = .v4Zlib
+    var chdZlibLevel: Int = 6
+    var ccdInclude2448Subchannel: Bool = false
+    var verifyChecksums: Bool = true
+}
+
+struct DiscConversionReport: Equatable {
+    var sourceFilename: String
+    var targetFormat: DiscConvertFormat
+    var primaryOutputFilename: String
+    var sidecarOutputFilename: String?
+    var inputBytes: Int
+    var outputBytes: Int
+    var sidecarBytes: Int
+    var sectorCount: Int
+    var outputSectorSize: Int
+    var sha1Hex: String?
+    var crc32Hex: String?
+    var elapsedMs: Int
+    var generatedSidecarPreview: String? = nil
+    var compressionSavedPercent: Double? = nil
 }
 
 // MARK: - Persistence and conflicts
@@ -915,4 +1095,87 @@ struct FileConflictPrompt: Equatable, Identifiable {
 struct FileConflictDecision: Equatable {
     var action: FileConflictAction
     var applyToAll: Bool = false
+}
+
+struct ExplorerTaskProgress: Equatable {
+    var title: String
+    var detail: String
+    var percent: Int = 0
+    var completedItems: Int = 0
+    var totalItems: Int = 0
+    var bytesProcessed: Int = 0
+    var totalBytes: Int = 0
+    var isRunning: Bool = true
+    var isCompleted: Bool = false
+    var isError: Bool = false
+
+    var fraction: Double {
+        Double(min(max(percent, 0), 100)) / 100.0
+    }
+}
+
+enum OpticalDiscType: String, CaseIterable, Identifiable {
+    case cdR = "CD_R"
+    case cdRom = "CD_ROM"
+    case audioCd = "AUDIO_CD"
+    case dvd = "DVD"
+    case dvdDl = "DVD_DL"
+    case bluray = "BLURAY"
+    case custom = "CUSTOM"
+
+    var id: String { rawValue }
+    var name: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .cdR: return "CD-R / CD-RW (700 MB)"
+        case .cdRom: return "CD-ROM (650 MB)"
+        case .audioCd: return "Audio CD-DA (80 min)"
+        case .dvd: return "DVD (DVD-R / DVD+R / DVD-RW)"
+        case .dvdDl: return "DVD-9 Dual Layer (8.5 GB)"
+        case .bluray: return "Blu-ray (BD-R / BD-RE)"
+        case .custom: return "Custom Optical Disc"
+        }
+    }
+
+    var shortCode: String {
+        switch self {
+        case .cdR: return "CD-R/RW"
+        case .cdRom: return "CD-ROM"
+        case .audioCd: return "Audio CD"
+        case .dvd: return "DVD"
+        case .dvdDl: return "DVD-9 DL"
+        case .bluray: return "Blu-ray"
+        case .custom: return "Custom"
+        }
+    }
+
+    var standardPreset: DiscMediaPreset {
+        switch self {
+        case .cdR: return .cdR700
+        case .cdRom: return .cdRom650
+        case .audioCd: return .cdR700
+        case .dvd: return .dvd5
+        case .dvdDl: return .dvd9
+        case .bluray: return .bluray25
+        case .custom: return .custom
+        }
+    }
+}
+
+struct LoadedDiscDetailsSummary: Equatable {
+    var discType: OpticalDiscType
+    var discTypeDisplay: String
+    var standardCapacityBytes: Int
+    var totalSectorsCapacity: Int
+    var usedSpaceBytes: Int
+    var payloadContentBytes: Int
+    var remainingFreeBytes: Int
+    var percentUsed: Double
+    var exceedsStandardCapacity: Bool
+    var isFullCapacityDump: Bool
+    var volumeLabel: String
+    var filesystemSummary: String
+    var sectorSize: Int
+    var imageFormat: String
 }
