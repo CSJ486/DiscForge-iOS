@@ -28,9 +28,11 @@ final class AudioCdPreviewPlayer: @unchecked Sendable {
     }
 
     private func currentInFlight() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return inFlight
+        lock.withLock { inFlight }
+    }
+
+    private func adjustInFlight(by delta: Int) {
+        lock.withLock { inFlight += delta }
     }
 
     /// Converts `byteCount` bytes of interleaved little-endian 16-bit PCM and queues them for playback.
@@ -53,14 +55,9 @@ final class AudioCdPreviewPlayer: @unchecked Sendable {
             channels[0][i] = Float(left) / 32768.0
             if channelCount > 1 { channels[1][i] = Float(right) / 32768.0 }
         }
-        lock.lock()
-        inFlight += 1
-        lock.unlock()
+        adjustInFlight(by: 1)
         node.scheduleBuffer(buffer) { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            self.inFlight -= 1
-            self.lock.unlock()
+            self?.adjustInFlight(by: -1)
         }
     }
 
