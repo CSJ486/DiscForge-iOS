@@ -55,6 +55,12 @@ final class AudioCdPreviewPlayer: @unchecked Sendable {
             channels[0][i] = Float(left) / 32768.0
             if channelCount > 1 { channels[1][i] = Float(right) / 32768.0 }
         }
+        schedule(buffer)
+    }
+
+    /// Synchronous on purpose: the completion-handler form of `scheduleBuffer` must not be
+    /// called from an async context (the async overload would wait until playback finishes).
+    private func schedule(_ buffer: AVAudioPCMBuffer) {
         adjustInFlight(by: 1)
         node.scheduleBuffer(buffer) { [weak self] in
             self?.adjustInFlight(by: -1)
