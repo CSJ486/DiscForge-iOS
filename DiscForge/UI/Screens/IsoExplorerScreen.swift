@@ -589,6 +589,15 @@ struct IsoExplorerScreen: View {
         }
     }
 
+    private static func trackDetailParts(_ fileTrack: InspectedCueFileTrack) -> [String] {
+        var detail = ["Start LBA \(fileTrack.startSectorInFile)"]
+        if fileTrack.sectorCount > 0 {
+            detail.append("\(fileTrack.sectorCount) sectors")
+            detail.append(fileTrack.durationMsf)
+        }
+        return detail
+    }
+
     private func binFileRow(
         inspected: ImageInspectionResult,
         fileIdx: Int,
@@ -663,11 +672,7 @@ struct IsoExplorerScreen: View {
                         }
                         return String(format: "Track %02d • Music Track (AUDIO)", fileTrack.trackNumber)
                     }()
-                    var detail = ["Start LBA \(fileTrack.startSectorInFile)"]
-                    if fileTrack.sectorCount > 0 {
-                        detail.append("\(fileTrack.sectorCount) sectors")
-                        detail.append(fileTrack.durationMsf)
-                    }
+                    let detail = Self.trackDetailParts(fileTrack)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(trackHeader)
                             .font(DiscForgeFont.bodySmall())
