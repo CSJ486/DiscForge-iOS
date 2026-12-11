@@ -117,9 +117,10 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     }
 
     static func fromDeviceLocale(_ locale: Locale) -> AppLanguage {
-        let lang = (locale.language.languageCode?.identifier ?? "en").lowercased()
-        let region = (locale.region?.identifier ?? "").uppercased()
-        let script = locale.language.script?.identifier ?? ""
+        let parts = localeParts(locale)
+        let lang = parts.language.lowercased()
+        let region = parts.region.uppercased()
+        let script = parts.script
         switch lang {
         case "zh":
             if script.caseInsensitiveCompare("Hant") == .orderedSame || ["TW", "HK", "MO"].contains(region) {
@@ -130,6 +131,23 @@ enum AppLanguage: String, CaseIterable, Identifiable {
         case "in": return .indonesian
         default:
             return allCases.first(where: { $0 != .system && $0.code.lowercased() == lang }) ?? .english
+        }
+    }
+
+    /// Language, region and script codes of a locale. `Locale.Language` needs iOS 16, so iOS 15 reads the older properties.
+    private static func localeParts(_ locale: Locale) -> (language: String, region: String, script: String) {
+        if #available(iOS 16.0, *) {
+            return (
+                locale.language.languageCode?.identifier ?? "en",
+                locale.region?.identifier ?? "",
+                locale.language.script?.identifier ?? ""
+            )
+        } else {
+            return (
+                locale.languageCode ?? "en",
+                locale.regionCode ?? "",
+                locale.scriptCode ?? ""
+            )
         }
     }
 }
