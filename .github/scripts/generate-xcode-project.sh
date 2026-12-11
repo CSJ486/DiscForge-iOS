@@ -44,8 +44,8 @@ if ! grep -Fq 'DiscForgeTests' <<<"$LISTING"; then
 fi
 
 SETTINGS="$(xcodebuild -showBuildSettings -project DiscForge.xcodeproj -scheme DiscForge -configuration Debug)"
-grep -Eq 'IPHONEOS_DEPLOYMENT_TARGET = 18\.0' <<<"$SETTINGS" || {
-  echo "::error::The generated project does not retain the iOS 18.0 deployment target." >&2
+grep -Eq 'IPHONEOS_DEPLOYMENT_TARGET = 15\.0' <<<"$SETTINGS" || {
+  echo "::error::The generated project does not retain the iOS 15.0 deployment target." >&2
   exit 1
 }
 grep -Fq 'PRODUCT_BUNDLE_IDENTIFIER = com.csj486.discforge' <<<"$SETTINGS" || {
