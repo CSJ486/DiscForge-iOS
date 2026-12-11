@@ -165,8 +165,8 @@ struct DiscDetailsDashboardCard: View {
                 }
             }
         }
-        .onChange(of: inspected.uriString) { _, _ in mediaOverride = nil }
-        .onChange(of: inspected.filename) { _, _ in mediaOverride = nil }
+        .onChange(of: inspected.uriString) { _ in mediaOverride = nil }
+        .onChange(of: inspected.filename) { _ in mediaOverride = nil }
     }
 
     private func badgeChip(text: String, systemName: String?, tint: Color) -> some View {

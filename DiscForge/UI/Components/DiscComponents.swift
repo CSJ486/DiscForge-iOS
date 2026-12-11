@@ -71,7 +71,7 @@ struct DFTextField: View {
                 .font(monospaced ? DiscForgeFont.mono(14) : DiscForgeFont.bodyMedium())
                 .keyboardType(keyboard)
                 .textInputAutocapitalization(autocapitalization)
-                .autocorrectionDisabled()
+                .dfAutocorrectionDisabled()
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(palette.surfaceVariant, in: RoundedRectangle(cornerRadius: DiscForgeRadius.small, style: .continuous))
@@ -95,7 +95,7 @@ struct DFIntField: View {
             }
         ), keyboard: .numberPad, monospaced: true)
         .focused($focused)
-        .onChange(of: focused) { _, isFocused in
+        .onChange(of: focused) { isFocused in
             if isFocused { text = String(value) }
         }
     }
