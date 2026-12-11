@@ -1,0 +1,34 @@
+DiscForge iOS 15 update - changed files only
+============================================
+
+Extract this zip at the root of the repo and let it replace the files that already exist.
+Paths inside the zip are the same as in the repo. (.github is a hidden folder on macOS/Windows.)
+This CHANGED_FILES.txt is only a list - do not add it to the repo.
+
+NEW (does not exist in the repo yet - add it)
+  DiscForge/UI/Components/IOS15Compat.swift
+
+REPLACE - needed for the iOS 15 minimum (replace all of them together)
+  project.yml                                     deployment target 15.0
+  .github/scripts/generate-xcode-project.sh       checks for 15.0 (must match project.yml)
+  .github/workflows/swift.yml                     summary line: Minimum iOS 15.0
+  .github/workflows/release.yml                   summary line: Minimum iOS 15.0
+  DiscForge/App/DiscForgeApp.swift                @StateObject, root navigation helper
+  DiscForge/ViewModel/DiscForgeViewModel.swift    ObservableObject + @Published (was @Observable)
+  DiscForge/ViewModel/AudioCdPreviewPlayer.swift  lock()/unlock() instead of withLock
+  DiscForge/Models/AppLanguage.swift              Locale calls guarded for iOS 15
+  DiscForge/UI/Components/DiscComponents.swift
+  DiscForge/UI/Components/DiscDetailsDashboard.swift
+  DiscForge/UI/Screens/AuthoringScreen.swift
+  DiscForge/UI/Screens/CapacityConfigScreen.swift
+  DiscForge/UI/Screens/DashboardScreen.swift
+  DiscForge/UI/Screens/DiscConverterScreen.swift
+  DiscForge/UI/Screens/DiscUtilsScreen.swift
+  DiscForge/UI/Screens/FloppyCreatorScreen.swift
+  DiscForge/UI/Screens/IsoExplorerScreen.swift
+  DiscForge/UI/Screens/SettingsAndAboutScreens.swift
+
+OPTIONAL - documentation only, safe to skip
+  README.md
+  PORTING_GUIDE.md
+  PORT_NOTES.md

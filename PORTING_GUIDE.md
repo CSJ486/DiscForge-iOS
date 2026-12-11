@@ -1,19 +1,20 @@
-# DiscForge Android (Kotlin/Compose) -> iOS 18+ (Swift/SwiftUI) porting guide
+# DiscForge Android (Kotlin/Compose) -> iOS 15+ (Swift/SwiftUI) porting guide
 
 Source (read-only): `/home/claude/src_android/app/src/main/java/com/example/...`
 Target: `/home/claude/DiscForgeiOS/DiscForge/...`
 
 **There is NO Swift compiler in this sandbox.** Everything you write must compile first time on
-Xcode 16+/Swift 5 language mode with **zero errors and zero warnings**. Re-read every file you write
+Xcode 27.1 / Swift 5 language mode with **zero errors and zero warnings**. Re-read every file you write
 as if you were the compiler before you finish (types, labels, `try`/`await`, optionals, exhaustive
 `switch`, unused variables, `let` vs `var`).
 
 ## 1. Build settings you can rely on
-* iOS deployment target 18.0, Xcode 16+, `SWIFT_VERSION = 5.0`, `SWIFT_STRICT_CONCURRENCY = minimal`.
+* iOS deployment target 15.0 (built with Xcode 27.1), `SWIFT_VERSION = 5.0`, `SWIFT_STRICT_CONCURRENCY = minimal`.
 * One app module named `DiscForge` (no extra frameworks / SPM packages; Apple frameworks only).
 * Engines are plain, non-isolated Swift (no actors). The view model and all SwiftUI views are `@MainActor`.
-* Observation: `@Observable` (import Observation / SwiftUI) for the view model, `@State`/`@Bindable` in views.
-  Do **not** use `ObservableObject`/`@Published`/Combine.
+* Observation: `ObservableObject` with `@Published` stored state for the view model (`import Combine` in files that do not
+  import SwiftUI), `@StateObject` at the app root and `@ObservedObject` in every view that holds the view model.
+  Do **not** use `@Observable`, `@Bindable` or `import Observation` (they need iOS 17).
 
 ## 2. Foundation that already exists (READ THESE FILES FIRST, do not redefine anything in them)
 `DiscForge/Models/DiscModels.swift` (all models/enums - enum case names are lowerCamel, `rawValue` = Kotlin constant name),
@@ -71,16 +72,22 @@ Kotlin `copy(x = ...)` -> `var c = old; c.x = ...`.
 inline (the function is `async`, non-isolated; callers on the main actor hop off automatically). Progress callbacks:
 `onProgress: (X) -> Unit` -> `onProgress: (X) -> Void` (non-escaping when only called synchronously, `@escaping` only if stored).
 Suspend lambdas -> `() async throws -> Void`.
-`StateFlow`/`Flow` -> stored property on the `@Observable` view model / `AsyncStream` only if unavoidable.
+`StateFlow`/`Flow` -> `@Published` property on the view model / `AsyncStream` only if unavoidable.
 
 **Warning-free checklist (every item matters)**
 * No unused variables/constants/parameters-as-vars: use `_ =` for ignored results, `let` unless mutated.
 * No `var` that is never mutated, no unreachable code, no `try?` whose value is unused except for Void calls (`try? handle.close()` is fine).
-* No deprecated API (targets iOS 18 SDK): use `NavigationStack` (never `NavigationView`), `foregroundStyle` (never `foregroundColor`),
-  `clipShape(RoundedRectangle(cornerRadius:))` (never `cornerRadius`), `.tint` (never `accentColor`), `.navigationTitle`, `.confirmationDialog`,
-  `.alert(_:isPresented:actions:message:)`, `.onChange(of:) { oldValue, newValue in }` or `{ }` (never the single-parameter closure),
-  `.ignoresSafeArea()`, `.overlay { }`/`.background { }` trailing-closure forms, `AVURLAsset` + async `load`, `UTType` (never kUTType),
-  no `UIScreen.main`, no `UIApplication.shared.windows`, no `Text + Text` concatenation (use interpolation / AttributedString).
+* Nothing newer than iOS 15 may be called unguarded (a compile error). Use the helpers in `UI/Components/IOS15Compat.swift`:
+  `DFNavigationContainer` (sheets) and `DFPathNavigation` (root, path array) instead of `NavigationStack`, `dfPresentationDetents`,
+  `dfTextPrompt` (alert with a text field), `dfFileDrop`, `dfAutocorrectionDisabled`, `dfHideScrollContentBackground`,
+  `dfOnChangeInitial`. Use the single-parameter `.onChange(of:) { newValue in }` (the two-parameter form is iOS 17). Do not write
+  `#available(iOS 15, *)` or older (always true, so it warns); only guard APIs that need iOS 16 or later. Avoid `Locale.language`,
+  `Locale.region`, `NSLock.withLock`, `Text.foregroundStyle` chains that continue with Text-only modifiers (iOS 16/17).
+* No API deprecated at iOS 15 or earlier: `foregroundStyle` (never `foregroundColor`), `clipShape(RoundedRectangle(cornerRadius:))`
+  (never `cornerRadius`), `.tint` (never `accentColor`), `.navigationTitle`, `.confirmationDialog`,
+  `.alert(_:isPresented:actions:message:)` (without text fields), `.ignoresSafeArea()`, `.overlay { }`/`.background { }`
+  trailing-closure forms, `AVURLAsset` + async `load`, `UTType` (never kUTType),
+  no `UIApplication.shared.windows`, no `Text + Text` concatenation (use interpolation / AttributedString).
 * Closures capturing `self` in classes: use `[weak self]` only when needed; no retain-cycle warnings are produced by the compiler but avoid `self.` omissions in escaping closures (that is an error).
 * Exhaustive `switch`; no `default:` on enums you fully cover (the compiler warns "default will never be executed").
 * Do not mark things `async` that never await, do not `await` non-async calls, do not `try` non-throwing calls (warnings).

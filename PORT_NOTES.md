@@ -34,3 +34,12 @@ Progress log below:
 - Localization: `Tools/generate_localizations.py <android i18n dir>` regenerates `DiscForge/Resources/Localizable.xcstrings` (25 languages, English text as key). Interpolated strings, strings containing `%`, and String-typed (non-LocalizedStringKey) values stay English.
 - NOT compiled: no Swift toolchain was available. Run `xcodegen generate` and build in Xcode 27.1 to catch type errors.
 - Leftover: ViewModel still holds unused `recentProjects` storage (Android removed the feature from the UI).
+
+## iOS 15 minimum (replaces iOS 18)
+- Deployment target is 15.0 (`project.yml`, `generate-xcode-project.sh` check, workflow summaries, README, PORTING_GUIDE).
+- `DiscForgeViewModel` is an `ObservableObject` (`@Published`); `DiscForgeApp` uses `@StateObject`, every view holding the view model uses `@ObservedObject`.
+- `UI/Components/IOS15Compat.swift` holds the fallbacks: `DFNavigationContainer`, `DFPathNavigation` (hidden-NavigationLink chain on iOS 15),
+  `dfPresentationDetents`, `dfTextPrompt`, `dfFileDrop`, `dfAutocorrectionDisabled`, `dfHideScrollContentBackground`, `dfOnChangeInitial`.
+- Two-parameter `onChange` replaced by the single-parameter form; `.topBarTrailing` by `.navigationBarTrailing`; `Locale.language/region` guarded with `#available(iOS 16.0, *)`; `NSLock.withLock` replaced by `lock()/unlock()`.
+- Degraded on iOS 15: file drag-and-drop onto the workspace is unavailable, sheets are always full height, new-folder/rename prompts use a sheet instead of an alert.
+- NOT compiled here (no Swift toolchain): the CI build is the first real compile of these changes.

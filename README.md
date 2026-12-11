@@ -1,12 +1,6 @@
-Android Version is now Available
-
-[https://github.com/CSJ486/discforge-android](https://github.com/CSJ486/discforge-android)
-
----
-
 # DiscForge for iOS
 
-DiscForge is an offline-first native optical-disc authoring and image-management app for iPhone and iPad. The project is written in Swift and SwiftUI and targets **iOS 18.0 or later**.
+DiscForge is an offline-first native optical-disc authoring and image-management app for iPhone and iPad. The project is written in Swift and SwiftUI and targets **iOS 15.0 or later**.
 
 ## Features
 
@@ -24,9 +18,25 @@ DiscForge is an offline-first native optical-disc authoring and image-management
 ## Requirements
 
 - Xcode 27.1 or later for the complete iPhone Duo / iOS 27.1 SDK validation path.
-- iOS deployment target: 18.0.
+- iOS deployment target: 15.0.
 - XcodeGen 2.48.0 or later.
 - Apple frameworks only; there are no external Swift package dependencies.
+
+## iOS 15 compatibility
+
+DiscForge supports iOS 15 and later. SwiftUI features that need iOS 16 or 17 are wrapped in small helpers
+(`DiscForge/UI/Components/IOS15Compat.swift`) that use the newer API when the device has it and an iOS 15
+equivalent otherwise:
+
+| Area | iOS 16 and later | iOS 15 |
+|---|---|---|
+| Navigation | `NavigationStack` | stacked `NavigationView` driven by the same path array |
+| Sheet height | medium / large detents | full-height sheet |
+| New folder / rename prompts | alert with a text field | small form in a sheet |
+| Dropping files onto the workspace | supported | not available, use the add-files button |
+| Text editor / list background | default background hidden | system background |
+
+The view model is an `ObservableObject` (`@Published` state), because `@Observable` needs iOS 17.
 
 ## Generate and open the Xcode project
 
@@ -38,7 +48,7 @@ xcodegen generate --spec project.yml
 open DiscForge.xcodeproj
 ```
 
-Select the shared **DiscForge** scheme and an iOS 18 or later simulator or a signed device.
+Select the shared **DiscForge** scheme and a simulator or a signed device. Xcode 27.1 supports simulators and on-device debugging for iOS 17 and later only; the app's deployment target is iOS 15, so check iOS 15 and 16 behaviour on an installed build.
 
 ## Run tests
 
