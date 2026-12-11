@@ -1,5 +1,5 @@
 import Foundation
-import Observation
+import Combine
 
 /// Where finished images and exported files go when the user has not picked a folder.
 enum OutputLocation {
@@ -27,80 +27,79 @@ enum OutputLocation {
 /// - `DiscForgeViewModel+Explorer.swift`: image explorer, extraction, audio ripping
 /// - `DiscForgeViewModel+Tools.swift`: floppy creator, converter and DiscUtils tools
 @MainActor
-@Observable
-final class DiscForgeViewModel {
+final class DiscForgeViewModel: ObservableObject {
 
-    // MARK: Observable state
+    // MARK: Published state (drives SwiftUI updates)
 
-    var projectState = DiscProjectUiState()
-    var settings: AppSettings
-    var recentProjects: [RecentProjectRecord]
+    @Published var projectState = DiscProjectUiState()
+    @Published var settings: AppSettings
+    @Published var recentProjects: [RecentProjectRecord]
 
-    var buildProgress: ImageCreationProgress? = nil
-    var isBuildDialogMinimized = false
+    @Published var buildProgress: ImageCreationProgress? = nil
+    @Published var isBuildDialogMinimized = false
 
-    var inspectedImage: ImageInspectionResult? = nil
-    var explorerStatus: String? = nil
-    var isInspecting = false
-    var extractionProgress: String? = nil
-    var explorerTaskProgress: ExplorerTaskProgress? = nil
-    var audioPreviewState: AudioPreviewState? = nil
-    var checksumResult: ImageChecksumResult? = nil
-    var isComputingChecksums = false
-    var processingMessage: String? = nil
-    var fileConflictPrompt: FileConflictPrompt? = nil
+    @Published var inspectedImage: ImageInspectionResult? = nil
+    @Published var explorerStatus: String? = nil
+    @Published var isInspecting = false
+    @Published var extractionProgress: String? = nil
+    @Published var explorerTaskProgress: ExplorerTaskProgress? = nil
+    @Published var audioPreviewState: AudioPreviewState? = nil
+    @Published var checksumResult: ImageChecksumResult? = nil
+    @Published var isComputingChecksums = false
+    @Published var processingMessage: String? = nil
+    @Published var fileConflictPrompt: FileConflictPrompt? = nil
 
     // Floppy creator
-    var floppyFiles: [FloppyInputFile] = []
-    var floppyStatus: String? = nil
+    @Published var floppyFiles: [FloppyInputFile] = []
+    @Published var floppyStatus: String? = nil
 
     // CDs converter
-    var converterSourceFilename: String? = nil
-    var converterSourceBytes: Int = 0
-    var converterDetectedLayout: DetectedOpticalImageLayout? = nil
-    var converterDescriptorFilename: String? = nil
-    var converterParsedSheet: ParsedCueOrCcdSheet? = nil
-    var converterOptions = DiscConversionOptions()
-    var converterLastReport: DiscConversionReport? = nil
-    var converterProgress: Float = 0
-    var converterIsConverting = false
-    var converterStatus: String? = nil
+    @Published var converterSourceFilename: String? = nil
+    @Published var converterSourceBytes: Int = 0
+    @Published var converterDetectedLayout: DetectedOpticalImageLayout? = nil
+    @Published var converterDescriptorFilename: String? = nil
+    @Published var converterParsedSheet: ParsedCueOrCcdSheet? = nil
+    @Published var converterOptions = DiscConversionOptions()
+    @Published var converterLastReport: DiscConversionReport? = nil
+    @Published var converterProgress: Float = 0
+    @Published var converterIsConverting = false
+    @Published var converterStatus: String? = nil
 
     // DiscUtils
-    var discUtilsAnalysis: DiscUtilsAnalysis? = nil
-    var discUtilsSectorLba: Int = 0
-    var discUtilsSectorHex: String = ""
-    var discUtilsStatus: String? = nil
+    @Published var discUtilsAnalysis: DiscUtilsAnalysis? = nil
+    @Published var discUtilsSectorLba: Int = 0
+    @Published var discUtilsSectorHex: String = ""
+    @Published var discUtilsStatus: String? = nil
 
-    // MARK: Internal (not observed)
+    // MARK: Internal (not published)
 
-    @ObservationIgnored let storageRepo = ProjectStorageRepository()
-    @ObservationIgnored let streamResolver: ContentStreamResolver
-    @ObservationIgnored let imageReader = IsoImageReader()
-    @ObservationIgnored let writerEngine: DiscImageWriterEngine
+    let storageRepo = ProjectStorageRepository()
+    let streamResolver: ContentStreamResolver
+    let imageReader = IsoImageReader()
+    let writerEngine: DiscImageWriterEngine
 
-    @ObservationIgnored var activeBuildTask: Task<Void, Never>? = nil
-    @ObservationIgnored var activeBackgroundTaskTitles: [String: String] = [:]
-    @ObservationIgnored var lastOsProgressUpdateMs: Int = 0
-    @ObservationIgnored var lastOsProgressPercent: Int = -1
+    var activeBuildTask: Task<Void, Never>? = nil
+    var activeBackgroundTaskTitles: [String: String] = [:]
+    var lastOsProgressUpdateMs: Int = 0
+    var lastOsProgressPercent: Int = -1
 
-    @ObservationIgnored var activeConflictContinuation: CheckedContinuation<FileConflictDecision, Never>? = nil
+    var activeConflictContinuation: CheckedContinuation<FileConflictDecision, Never>? = nil
 
     // Explorer CUE / BIN state
-    @ObservationIgnored var pendingCueText: String? = nil
-    @ObservationIgnored var pendingCueFilename: String? = nil
-    @ObservationIgnored var activeSectorSource: RandomAccessSectorSource? = nil
+    var pendingCueText: String? = nil
+    var pendingCueFilename: String? = nil
+    var activeSectorSource: RandomAccessSectorSource? = nil
     /// Attached BIN files for multi-file CUE sheets: key (lower-cased filename or "file_idx:N") to (display name, URL).
-    @ObservationIgnored var attachedCueBinUrls: [String: (String, URL)] = [:]
-    @ObservationIgnored var activeExplorerTask: Task<Void, Never>? = nil
-    @ObservationIgnored var audioPreviewTask: Task<Void, Never>? = nil
-    @ObservationIgnored var audioPreviewPlayer: AudioCdPreviewPlayer? = nil
+    var attachedCueBinUrls: [String: (String, URL)] = [:]
+    var activeExplorerTask: Task<Void, Never>? = nil
+    var audioPreviewTask: Task<Void, Never>? = nil
+    var audioPreviewPlayer: AudioCdPreviewPlayer? = nil
 
     // Tool sources
-    @ObservationIgnored var converterSourceURL: URL? = nil
-    @ObservationIgnored var converterDescriptorURL: URL? = nil
-    @ObservationIgnored var converterTask: Task<Void, Never>? = nil
-    @ObservationIgnored var discUtilsSourceURL: URL? = nil
+    var converterSourceURL: URL? = nil
+    var converterDescriptorURL: URL? = nil
+    var converterTask: Task<Void, Never>? = nil
+    var discUtilsSourceURL: URL? = nil
 
     init() {
         let repo = ProjectStorageRepository()
