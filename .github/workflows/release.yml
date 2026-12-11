@@ -242,7 +242,7 @@ jobs:
             echo ''
             echo "- Version: ${{ steps.version.outputs.tag }}"
             echo '- Bundle ID: com.csj486.discforge'
-            echo '- Minimum iOS: 18.0'
+            echo '- Minimum iOS: 15.0'
             echo '- iOS Simulator: Debug and Release (ARM64)'
             echo '- Device IPA: signed if credentials are configured; otherwise unsigned inspection containers'
             echo '- Appetize credentials are not required for GitHub Releases.'

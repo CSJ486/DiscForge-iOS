@@ -205,9 +205,11 @@ jobs:
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
             echo 'Apple signing credentials are incomplete. Unsigned inspection IPA containers will be produced.'
             echo "Missing secret names: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=Signed device IPA export skipped::Add these repository secrets to enable it: ${missing[*]}. Unsigned inspection IPAs were produced instead. See SIGNING_SETUP.md."
           fi
 
-      - name: Export signed Debug and Release device IPAs
+      - name: Export signed Debug and Release device IPAs (needs Apple signing secrets)
+        id: export
         if: steps.signing.outputs.enabled == 'true'
         env:
           IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
@@ -276,7 +278,8 @@ jobs:
             echo ''
             echo "- Xcode: $(xcodebuild -version | head -n 1)"
             echo "- Bundle ID: $BUNDLE_ID"
-            echo '- Minimum iOS: 18.0'
+            echo '- Minimum iOS: 15.0'
             echo '- Simulator architecture: ARM64'
             echo '- Swift warnings are treated as errors.'
+            echo "- Signed device IPA export: ${{ steps.export.outcome || 'not reached' }} (skipped = Apple signing secrets not configured; unsigned inspection IPAs were produced instead)"
           } >> "$GITHUB_STEP_SUMMARY"
