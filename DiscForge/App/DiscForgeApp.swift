@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 @main
 struct DiscForgeApp: App {
-    @State private var viewModel = DiscForgeViewModel()
+    @StateObject private var viewModel = DiscForgeViewModel()
 
     private var appLocale: Locale {
         if let id = AppLanguage.fromCode(viewModel.settings.languageCode).localeIdentifier {
@@ -47,7 +47,7 @@ private let primaryTabs: [PrimaryTab] = [
 struct DiscForgeRootView: View {
     @Environment(\.palette) private var palette
     @Environment(\.horizontalSizeClass) private var sizeClass
-    let viewModel: DiscForgeViewModel
+    @ObservedObject var viewModel: DiscForgeViewModel
 
     @State private var selectedTab: AppDestination = .dashboard
     @State private var path: [AppDestination] = []
@@ -62,17 +62,16 @@ struct DiscForgeRootView: View {
     var body: some View {
         HStack(spacing: 0) {
             if isWide { rail }
-            NavigationStack(path: $path) {
+            DFPathNavigation(path: $path) {
                 content(for: selectedTab)
                     .navigationTitle(selectedTab.label)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar { buildChip }
-                    .navigationDestination(for: AppDestination.self) { dest in
-                        content(for: dest)
-                            .navigationTitle(dest.label)
-                            .navigationBarTitleDisplayMode(.inline)
-                            .toolbar { buildChip }
-                    }
+            } destination: { dest in
+                content(for: dest)
+                    .navigationTitle(dest.label)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { buildChip }
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -163,7 +162,7 @@ struct DiscForgeRootView: View {
 
     @ToolbarContentBuilder
     private var buildChip: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItem(placement: .navigationBarTrailing) {
             if let build = viewModel.buildProgress,
                viewModel.isBuildDialogMinimized,
                !build.isCompleted, !build.isCancelled, build.errorMessage == nil {
