@@ -208,13 +208,13 @@ struct CapacityConfigScreen: View {
             targetCategory = capacityConfig.mediaPreset.category
             resetInputsFromConfig()
         }
-        .onChange(of: capacityConfig.totalSectors) { _, _ in
+        .onChange(of: capacityConfig.totalSectors) { _ in
             lastEditedField = .capacity
             resetInputsFromConfig()
         }
-        .onChange(of: capacityConfig.sectorMode) { _, _ in resetInputsFromConfig() }
-        .onChange(of: capacityConfig.mediaPreset) { _, newValue in targetCategory = newValue.category }
-        .onChange(of: volumeLabel) { _, newValue in
+        .onChange(of: capacityConfig.sectorMode) { _ in resetInputsFromConfig() }
+        .onChange(of: capacityConfig.mediaPreset) { newValue in targetCategory = newValue.category }
+        .onChange(of: volumeLabel) { newValue in
             if newValue != labelDraft { labelDraft = newValue }
         }
     }

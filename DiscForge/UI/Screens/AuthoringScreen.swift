@@ -25,7 +25,7 @@ private enum AuthoringExport {
 struct AuthoringScreen: View {
     @Environment(\.palette) private var palette
     @Environment(\.horizontalSizeClass) private var sizeClass
-    let viewModel: DiscForgeViewModel
+    @ObservedObject var viewModel: DiscForgeViewModel
     var onNavigate: (AppDestination) -> Void = { _ in }
     var onCreateImage: () -> Void = {}
 
@@ -114,11 +114,11 @@ struct AuthoringScreen: View {
             }
         }
         .background(palette.background)
-        .dropDestination(for: URL.self) { urls, _ in
+        .dfFileDrop(isTargeted: $dropTargeted) { urls in
             guard !urls.isEmpty else { return false }
             viewModel.addFilesFromURLs(urls)
             return true
-        } isTargeted: { dropTargeted = $0 }
+        }
         .exportDestinationDialog(isPresented: $showDestination) { folder in
             guard let export = pendingExport else { return }
             pendingExport = nil
@@ -136,19 +136,26 @@ struct AuthoringScreen: View {
         ) { result in
             handleImport(result)
         }
-        .alert("Create Folder", isPresented: $showNewFolder) {
-            TextField("Folder name", text: $newFolderName)
-            Button("Create") { viewModel.createNewFolder(newFolderName) }
-            Button("Cancel", role: .cancel) {}
-        }
-        .alert("Rename Item", isPresented: $showRename) {
-            TextField("New name", text: $renameText)
-            Button("Save") {
+        .dfTextPrompt(
+            "Create Folder",
+            isPresented: $showNewFolder,
+            text: $newFolderName,
+            placeholder: "Folder name",
+            confirmTitle: "Create",
+            onConfirm: { viewModel.createNewFolder(newFolderName) }
+        )
+        .dfTextPrompt(
+            "Rename Item",
+            isPresented: $showRename,
+            text: $renameText,
+            placeholder: "New name",
+            confirmTitle: "Save",
+            onConfirm: {
                 if let entry = renameTarget { viewModel.renameEntry(entry.id, newName: renameText) }
                 renameTarget = nil
-            }
-            Button("Cancel", role: .cancel) { renameTarget = nil }
-        }
+            },
+            onCancel: { renameTarget = nil }
+        )
         .alert("Clear Workspace", isPresented: $showClearConfirm) {
             Button("Clear", role: .destructive) { viewModel.clearWorkspace() }
             Button("Cancel", role: .cancel) {}
@@ -316,7 +323,7 @@ private struct ToggleRow: View {
 
 private struct DiscContentTab: View {
     @Environment(\.palette) private var palette
-    let viewModel: DiscForgeViewModel
+    @ObservedObject var viewModel: DiscForgeViewModel
     let isWide: Bool
     let dropTargeted: Bool
     let onAddFiles: () -> Void
@@ -597,7 +604,7 @@ private struct DiscContentTab: View {
                 ))
                 .font(DiscForgeFont.bodyMedium())
                 .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+                .dfAutocorrectionDisabled()
                 if !state.searchQuery.isEmpty {
                     Button { viewModel.setSearchQuery("") } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(palette.onSurfaceVariant)
@@ -822,7 +829,7 @@ private struct DiscContentTab: View {
 
 private struct FilesystemMetadataTab: View {
     @Environment(\.palette) private var palette
-    let viewModel: DiscForgeViewModel
+    @ObservedObject var viewModel: DiscForgeViewModel
     let onAudioMeta: () -> Void
     let onChangeTemplate: () -> Void
 
@@ -970,7 +977,7 @@ private struct FilesystemMetadataTab: View {
 
 private struct BootAndOutputTab: View {
     @Environment(\.palette) private var palette
-    let viewModel: DiscForgeViewModel
+    @ObservedObject var viewModel: DiscForgeViewModel
     let onPickBootImage: () -> Void
     let onPickSecondaryEfi: () -> Void
     let onLoadCue: () -> Void
@@ -1115,9 +1122,9 @@ private struct BootAndOutputTab: View {
                     set: { viewModel.updateCueSheetText($0) }
                 ))
                 .font(DiscForgeFont.mono(12))
-                .scrollContentBackground(.hidden)
+                .dfHideScrollContentBackground()
                 .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+                .dfAutocorrectionDisabled()
                 .frame(minHeight: 140, maxHeight: 300)
                 .padding(8)
                 .background(palette.surfaceVariant, in: RoundedRectangle(cornerRadius: DiscForgeRadius.small, style: .continuous))
@@ -1293,7 +1300,7 @@ private struct MoveSheet: View {
     let onClose: () -> Void
 
     var body: some View {
-        NavigationStack {
+        DFNavigationContainer {
             List {
                 ForEach(Array(DiscTreeManager.getAllFolders(root: root).filter { $0.first.id != entry.id }.enumerated()), id: \.offset) { _, item in
                     Button {
@@ -1310,7 +1317,7 @@ private struct MoveSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Close", action: onClose) }
             }
         }
-        .presentationDetents([.medium, .large])
+        .dfPresentationDetents(.mediumAndLarge)
     }
 }
 
@@ -1320,7 +1327,7 @@ private struct EntryInfoSheet: View {
     let onClose: () -> Void
 
     var body: some View {
-        NavigationStack {
+        DFNavigationContainer {
             VStack(alignment: .leading, spacing: 8) {
                 switch entry {
                 case .folder(let folder):
@@ -1344,7 +1351,7 @@ private struct EntryInfoSheet: View {
                 ToolbarItem(placement: .confirmationAction) { Button("OK", action: onClose) }
             }
         }
-        .presentationDetents([.medium])
+        .dfPresentationDetents(.medium)
     }
 
     private func row(_ text: String) -> some View {
@@ -1368,7 +1375,7 @@ private struct AudioCdDiscMetadataSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        DFNavigationContainer {
             ScrollView {
                 VStack(spacing: 10) {
                     DFTextField(title: "Album Title (TITLE)", text: $draft.albumTitle, autocapitalization: .words)
@@ -1406,7 +1413,7 @@ private struct AudioCdDiscMetadataSheet: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Save") { onSave(draft) } }
             }
         }
-        .presentationDetents([.large])
+        .dfPresentationDetents(.large)
     }
 }
 
@@ -1428,7 +1435,7 @@ private struct AudioTrackMetadataSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        DFNavigationContainer {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(trackFilename)
@@ -1479,7 +1486,7 @@ private struct AudioTrackMetadataSheet: View {
                 }
             }
         }
-        .presentationDetents([.large])
+        .dfPresentationDetents(.large)
     }
 }
 
@@ -1632,7 +1639,7 @@ private struct AuthorCompressionRatioCard: View {
                 .font(DiscForgeFont.labelSmall())
                 .foregroundStyle(palette.onSurfaceVariant)
         }
-        .onChange(of: syncKey, initial: true) { _, _ in
+        .dfOnChangeInitial(of: syncKey) { _ in
             manualInputText = String(estimate.manualRatioPercent ?? roundedRatio)
         }
     }

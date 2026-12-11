@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 struct FloppyCreatorScreen: View {
     @Environment(\.palette) private var palette
-    let viewModel: DiscForgeViewModel
+    @ObservedObject var viewModel: DiscForgeViewModel
     let onAttachedToBoot: () -> Void
 
     @State private var selectedPreset: FloppyPreset = .floppy144M

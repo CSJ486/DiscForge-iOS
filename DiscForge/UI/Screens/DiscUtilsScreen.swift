@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 struct DiscUtilsScreen: View {
     @Environment(\.palette) private var palette
     @Environment(\.openURL) private var openURL
-    let viewModel: DiscForgeViewModel
+    @ObservedObject var viewModel: DiscForgeViewModel
 
     @State private var lbaInput = "0"
     @State private var calcLbaInput = "16"
@@ -61,7 +61,7 @@ struct DiscUtilsScreen: View {
             .padding(16)
         }
         .background(palette.background)
-        .onChange(of: viewModel.discUtilsSectorLba) { _, newValue in lbaInput = String(newValue) }
+        .onChange(of: viewModel.discUtilsSectorLba) { newValue in lbaInput = String(newValue) }
         .fileImporter(isPresented: $showOpenPicker, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first {
                 viewModel.openDiscUtils(url)

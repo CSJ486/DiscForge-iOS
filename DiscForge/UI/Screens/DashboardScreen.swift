@@ -126,7 +126,7 @@ struct DashboardScreen: View {
                         .background(palette.primary.opacity(0.2), in: Capsule())
                     Text("DiscForge Studio")
                         .font(DiscForgeFont.headlineMedium())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.white)
                     Text("\(displayProjectName) • \(projectState.fsConfig.summaryLabel())")
                         .font(DiscForgeFont.bodySmall())
                         .foregroundStyle(Color(hex: 0xCBD5E1))

@@ -162,7 +162,7 @@ private struct LanguagePickerSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        DFNavigationContainer {
             List(filtered) { lang in
                 Button {
                     onPick(lang)

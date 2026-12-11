@@ -48,7 +48,7 @@ private struct ExplorerIndex {
 
 struct IsoExplorerScreen: View {
     @Environment(\.palette) private var palette
-    let viewModel: DiscForgeViewModel
+    @ObservedObject var viewModel: DiscForgeViewModel
     var onEditInWorkspace: () -> Void = {}
     var onInspectProperties: () -> Void = {}
 
@@ -142,15 +142,15 @@ struct IsoExplorerScreen: View {
             .padding(16)
         }
         .background(palette.background)
-        .onChange(of: indexKey, initial: true) { _, newKey in
+        .dfOnChangeInitial(of: indexKey) { newKey in
             if let i = inspected, index.key != newKey {
                 index = ExplorerIndex.build(key: newKey, entries: i.entries)
             }
         }
-        .onChange(of: inspected?.filename) { _, _ in
+        .onChange(of: inspected?.filename) { _ in
             resetLocalState()
         }
-        .onChange(of: inspected?.cueSheetSource) { _, _ in
+        .onChange(of: inspected?.cueSheetSource) { _ in
             expandedBinFileIndices = []
         }
         .exportDestinationDialog(isPresented: $showDestination) { folder in
@@ -903,7 +903,7 @@ struct IsoExplorerScreen: View {
                 TextField("Filter in \(currentPath.isEmpty ? "/" : currentPath)...", text: $searchQuery)
                     .font(DiscForgeFont.bodyMedium())
                     .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    .dfAutocorrectionDisabled()
                 if !searchQuery.isEmpty {
                     Button {
                         searchQuery = ""
@@ -1036,7 +1036,7 @@ struct IsoExplorerScreen: View {
     // MARK: CUE viewer
 
     private var cueSheetViewer: some View {
-        NavigationStack {
+        DFNavigationContainer {
             ScrollView([.vertical, .horizontal]) {
                 Text(inspected?.cueSheetSource ?? "")
                     .font(DiscForgeFont.mono(11))
@@ -1067,7 +1067,7 @@ struct IsoExplorerScreen: View {
 
 struct ImagePropertiesScreen: View {
     @Environment(\.palette) private var palette
-    let viewModel: DiscForgeViewModel
+    @ObservedObject var viewModel: DiscForgeViewModel
     var onOpenImage: () -> Void = {}
 
     var body: some View {

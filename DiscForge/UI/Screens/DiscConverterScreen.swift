@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 struct DiscConverterScreen: View {
     @Environment(\.palette) private var palette
-    let viewModel: DiscForgeViewModel
+    @ObservedObject var viewModel: DiscForgeViewModel
     var onOpenExplorer: () -> Void = {}
 
     @State private var targetFormat: DiscConvertFormat = .iso
